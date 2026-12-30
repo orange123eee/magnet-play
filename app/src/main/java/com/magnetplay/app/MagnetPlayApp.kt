@@ -29,6 +29,9 @@ class MagnetPlayApp : Application() {
         updater = AppUpdater(this)
         engine.startAsync()
         streamServer.start()
+        TrackerBooster.refreshIfStaleAsync(this) {
+            engine.boostTrackers(null)
+        }
     }
 
     private fun createNotificationChannels() {

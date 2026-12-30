@@ -749,7 +749,10 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                 errors.containsKey(hash) -> "出错"
                 paused -> "已暂停"
                 finished -> "已完成"
-                st == null || !hasMeta || st.state() == TorrentStatus.State.DOWNLOADING_METADATA -> "连接节点中…"
+                st == null || !hasMeta || st.state() == TorrentStatus.State.DOWNLOADING_METADATA -> {
+                    val peers = st?.numPeers() ?: 0
+                    if (peers > 0) "已连 $peers 节点 · 拉取索引…" else "寻找节点中 (DHT $dhtNodes)"
+                }
                 st.state() == TorrentStatus.State.CHECKING_FILES || st.state() == TorrentStatus.State.CHECKING_RESUME_DATA -> "校验文件"
                 dlRate > 0L -> "极速下载中"
                 else -> "等待节点"
