@@ -85,6 +85,7 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
         showLastCrashIfPresent()
         handleIncomingIntent(intent)
         engine.addListener(this)
+        checkForUpdatesSilentlyOnLaunch()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -991,6 +992,31 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
         scroll.addView(box)
         dialog.setContentView(scroll)
         dialog.show()
+    }
+
+    private fun checkForUpdatesSilentlyOnLaunch() {
+        val prefs = getSharedPreferences("magnetplay_updater", Context.MODE_PRIVATE)
+        val ignoredCode = prefs.getInt("ignored_version_code", 0)
+        ioExec.execute {
+            try {
+                val info = MagnetPlayApp.instance.updater.check()
+                if (!info.hasUpdate || info.versionCode == ignoredCode) return@execute
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    AlertDialog.Builder(this)
+                        .setTitle("发现新版本 v${info.versionName}")
+                        .setMessage(info.notes.ifBlank { "包含性能优化与问题修复，是否立即下载更新？" })
+                        .setNeutralButton("忽略此版") { _, _ ->
+                            prefs.edit().putInt("ignored_version_code", info.versionCode).apply()
+                        }
+                        .setNegativeButton("稍后", null)
+                        .setPositiveButton("立即更新") { _, _ -> startApkDownload(info) }
+                        .show()
+                }
+            } catch (_: Throwable) {
+                // Silent when offline or already up-to-date
+            }
+        }
     }
 
     private fun checkForUpdatesInteractive() {
