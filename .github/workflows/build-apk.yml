@@ -1,0 +1,140 @@
+name: Build MagnetPlay Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle.properties"
+      - ".github/workflows/build-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-magnetplay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Prepare release signing keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          else
+            # Generate a deterministic self-signed dev keystore only if repo secret is absent
+            keytool -genkeypair -v \
+              -keystore app/magnetplay-signing.keystore \
+              -storepass magnetplay -keypass magnetplay \
+              -alias magnetplay \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=MagnetPlay, O=MagnetPlay, C=CN"
+          fi
+
+      - name: Run unit tests & build arm64-v8a Release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VCODE=$((100 + GITHUB_RUN_NUMBER))
+          VNAME="1.0.${GITHUB_RUN_NUMBER}"
+          set +e
+          gradle testDebugUnitTest assembleRelease \
+            -PversionCode="$VCODE" \
+            -PversionName="$VNAME" \
+            --no-daemon --stacktrace 2>&1 | tee gradle_build.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            python3 - <<'PYEOF'
+          import pathlib
+          lines = pathlib.Path("gradle_build.log").read_text(encoding="utf-8", errors="replace").splitlines()
+          picked = [l for l in lines if any(k in l for k in ("FAILURE:", "What went wrong", "e: file://", "ERROR:", "Caused by:", "Execution failed for task", "FAILED"))]
+          tail = picked[-16:] if picked else lines[-25:]
+          msg = " | ".join(s.strip() for s in tail if s.strip())[:2400]
+          print(f"::error title=Gradle Failure::{msg}")
+          PYEOF
+            exit "$RC"
+          fi
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/MagnetPlay-arm64-v8a.apk
+          python3 - "$VNAME" "$VCODE" "${GITHUB_SHA::7}" <<'PYEOF'
+          import hashlib, json, pathlib, sys
+          vname, vcode, commit = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          apk_path = pathlib.Path("dist/MagnetPlay-arm64-v8a.apk")
+          apk_bytes = apk_path.read_bytes()
+          base = "https://github.com/orange123eee/magnet-play/releases/download/latest"
+          manifest = {
+              "schema": 1,
+              "version_name": vname,
+              "version_code": vcode,
+              "apk_size": len(apk_bytes),
+              "apk_sha256": hashlib.sha256(apk_bytes).hexdigest(),
+              "apk_url": f"{base}/MagnetPlay-arm64-v8a.apk",
+              "commit": commit,
+              "notes": f"MagnetPlay v{vname}（libtorrent 2.0 极速内核 · 边下边播 · 手势播放器 · 一键 Tracker 加速 · 前台保活通知）",
+          }
+          pathlib.Path("dist/update.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print("APK_SIZE:", len(apk_bytes))
+          PYEOF
+          ls -lh dist/
+          sha256sum dist/MagnetPlay-arm64-v8a.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MagnetPlay-arm64-v8a-apk
+          path: dist/MagnetPlay-arm64-v8a.apk
+          retention-days: 30
+
+      - name: Publish to GitHub Releases (latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="latest"
+          VNAME="1.0.${GITHUB_RUN_NUMBER}"
+          TITLE="MagnetPlay 极速磁力播放器 (v${VNAME})"
+          NOTES=$(cat <<EOF
+          独立安卓原生磁力下载与边下边播 App（arm64-v8a，内置 C++ libtorrent4j 2.0 引擎 + Media3 ExoPlayer）。
+
+          - 构建提交: \`${GITHUB_SHA::7}\`
+          - 极速下载: DHT + PEX + LSD + uTP/TCP 全开，内置优选公共 Tracker 一键注入加速
+          - 边下边播: 顺序分片 + 首尾 moov 原子优先 + 本地 HTTP 206 Range 服务，支持任意拖动进度条
+          - 手势播放: 左滑亮度 / 右滑音量 / 横滑进度 / 双击快进退 / 长按 2× 倍速 / 外部播放器调用
+
+          直接下载下方 \`MagnetPlay-arm64-v8a.apk\` 安装即可。
+          EOF
+          )
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --latest
+            gh release upload "$TAG" dist/MagnetPlay-arm64-v8a.apk dist/update.json --clobber
+          else
+            gh release create "$TAG" dist/MagnetPlay-arm64-v8a.apk dist/update.json --title "$TITLE" --notes "$NOTES" --latest
+          fi
