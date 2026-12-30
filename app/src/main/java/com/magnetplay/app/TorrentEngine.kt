@@ -100,9 +100,12 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     private fun findOwnedHandle(infoHash: String): TorrentHandle? {
         return try {
             if (!started || !session.isRunning) return null
-            val th = session.find(Sha1Hash(infoHash.lowercase(Locale.ROOT)))
+            val clean = infoHash.lowercase(Locale.ROOT)
+            if (clean.length != 40) return null
+            val raw = ByteArray(20) { i -> clean.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+            val th = session.find(Sha1Hash(raw))
             if (th != null && th.isValid) {
-                handles[infoHash.lowercase(Locale.ROOT)] = th
+                handles[clean] = th
                 th
             } else null
         } catch (_: Throwable) {
