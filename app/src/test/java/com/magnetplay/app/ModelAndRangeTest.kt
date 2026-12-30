@@ -129,4 +129,15 @@ class ModelAndRangeTest {
         assertEquals("0.00", FormatUtils.shareRatio(100L, 0L))
         assertEquals("1.50", FormatUtils.shareRatio(1500L, 1000L))
     }
+
+    @Test
+    fun compactPeerParserExtractsIpv4AndSeeds() {
+        val prefix = "d8:completei2e10:incompletei1e5:peers12:".toByteArray(Charsets.ISO_8859_1)
+        val p1 = byteArrayOf(101, 66, 197.toByte(), 143.toByte(), 0xC3.toByte(), 0x50.toByte()) // 101.66.197.143:50000
+        val p2 = byteArrayOf(113, 1, 99, 247.toByte(), 0x3A.toByte(), 0x98.toByte()) // 113.1.99.247:15000
+        val data = prefix + p1 + p2 + byteArrayOf('e'.code.toByte())
+        assertEquals(2, HttpTrackerBooster.extractBencodeInt(data, "complete"))
+        val peers = HttpTrackerBooster.parseCompactPeers(data)
+        assertEquals(listOf("101.66.197.143" to 50000, "113.1.99.247" to 15000), peers)
+    }
 }

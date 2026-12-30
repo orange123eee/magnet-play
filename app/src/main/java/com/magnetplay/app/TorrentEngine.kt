@@ -15,6 +15,7 @@ import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
 import org.libtorrent4j.Sha1Hash
+import org.libtorrent4j.TcpEndpoint
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
@@ -54,6 +55,7 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     private val errors = ConcurrentHashMap<String, String>()
     private val speedHistories = ConcurrentHashMap<String, ArrayDeque<Long>>()
     private val lastReboostAt = ConcurrentHashMap<String, Long>()
+    private val lastHttpProbeNote = ConcurrentHashMap<String, String>()
     private val cacheAttempted = ConcurrentHashMap.newKeySet<String>()
     private val listeners = ArrayList<Listener>()
 
@@ -259,6 +261,8 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                     // Announce to ALL trackers & tiers simultaneously for faster discovery
                     setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
                     setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
+                    // Disable static OpenSSL CA cert check (libtorrent4j on Android lacks system CA bundle)
+                    setBoolean(settings_pack.bool_types.validate_https_trackers.swigValue(), false)
                     setInteger(settings_pack.int_types.alert_queue_size.swigValue(), 2000)
                     setInteger(settings_pack.int_types.connection_speed.swigValue(), 30)
                     setInteger(settings_pack.int_types.request_timeout.swigValue(), 12)
@@ -574,66 +578,73 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
             persistMetas()
         } catch (_: Throwable) {
         }
-        // Immediately reflect the new task card in UI (0ms feedback)
+        // Immediately start libtorrent download (0ms) AND run parallel Kotlin HTTP tracker + cache booster
         pushSnapshotsAsync()
-        emitToast("正在极速解析元数据与节点…")
+        emitToast("已添加，正在多路连接节点与 HTTPS Tracker…")
 
-        // Pre-probe .torrent cache BEFORE session.download() (zero remove+re-add race, instant metadata!)
-        cacheExec.execute {
-            val cachedTi = try {
-                val bytes = TorrentCacheResolver.tryFetchTorrentBytes(hash, timeoutMs = 4000)
-                if (bytes != null) {
-                    val parsed = TorrentInfo(bytes)
-                    if (parsed.infoHash().toHex().lowercase(Locale.ROOT) == hash) {
-                        val tf = repo.torrentFileFor(hash)
-                        tf.writeBytes(bytes)
-                        parsed
-                    } else null
-                } else null
-            } catch (_: Throwable) {
-                null
-            }
-
-            engineExec.execute {
-                try {
-                    val curMeta = metas[hash] ?: return@execute
-                    if (!started || !session.isRunning) {
-                        if (startError.isNotBlank()) {
-                            errors[hash] = startError
-                            emitToast("引擎未就绪：$startError")
-                            pushSnapshotsAsync()
-                        }
-                        return@execute
+        engineExec.execute {
+            try {
+                if (!started || !session.isRunning) {
+                    if (startError.isNotBlank()) {
+                        errors[hash] = startError
+                        emitToast("引擎未就绪：$startError")
+                        pushSnapshotsAsync()
                     }
-                    var flags = torrent_flags_t().or_(TorrentFlags.AUTO_MANAGED)
-                    if (cfg.sequentialByDefault) flags = flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                    lastReboostAt[hash] = System.currentTimeMillis()
-                    markEngineActive()
-                    if (cachedTi != null) {
-                        metas[hash] = curMeta.copy(
-                            name = cachedTi.name().ifBlank { curMeta.name },
-                            torrentFilePath = repo.torrentFileFor(hash).absolutePath
-                        )
-                        persistMetas()
-                        trace("session.download.cached:${hash.take(8)}")
-                        session.download(cachedTi, saveDir, null, null, null, flags)
-                        emitToast("⚡ 缓存秒解析：${cachedTi.name().ifBlank { hash.take(8) }}")
-                    } else {
-                        trace("session.download.magnet:${hash.take(8)}:len=${boosted.length}")
-                        session.download(boosted, saveDir, flags)
-                    }
-                    trace("session.download.done:${hash.take(8)}")
-                    pushSnapshotsAsync()
-                    mainHandler.postDelayed({ clearCrashLock() }, 8000L)
-                } catch (t: Throwable) {
-                    val msg = "${t.javaClass.simpleName}: ${t.message ?: "添加失败"}"
-                    errors[hash] = msg
-                    emitToast("添加失败: $msg")
-                    pushSnapshotsAsync()
+                    return@execute
                 }
+                var flags = torrent_flags_t().or_(TorrentFlags.AUTO_MANAGED)
+                if (cfg.sequentialByDefault) flags = flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                lastReboostAt[hash] = System.currentTimeMillis()
+                markEngineActive()
+                trace("session.download.magnet:${hash.take(8)}:len=${boosted.length}")
+                session.download(boosted, saveDir, flags)
+                trace("session.download.done:${hash.take(8)}")
+                pushSnapshotsAsync()
+                mainHandler.postDelayed({ clearCrashLock() }, 8000L)
+            } catch (t: Throwable) {
+                val msg = "${t.javaClass.simpleName}: ${t.message ?: "添加失败"}"
+                errors[hash] = msg
+                emitToast("添加失败: $msg")
+                pushSnapshotsAsync()
             }
         }
+        // Launch Kotlin HttpURLConnection peer discovery immediately (uses Android Conscrypt TLS + VPN/proxy!)
+        triggerHttpPeerBoost(hash, announceToast = true)
         return true
+    }
+
+    private fun triggerHttpPeerBoost(hash: String, announceToast: Boolean) {
+        cacheExec.execute {
+            try {
+                val res = HttpTrackerBooster.announceForPeers(hash, TrackerBooster.getTrackers(appContext))
+                val summary = "HTTP直连 ${res.okTrackers}/${res.totalTrackers} 有效 · 发现 ${res.peers.size} 节点 · 最高做种 ${res.totalSeeds}" +
+                    if (res.okTrackers == 0 && res.lastError.isNotBlank()) "（${res.lastError}）" else ""
+                lastHttpProbeNote[hash] = summary
+                if (res.peers.isNotEmpty()) {
+                    engineExec.execute {
+                        try {
+                            val th = findOwnedHandle(hash) ?: return@execute
+                            var injected = 0
+                            for ((ip, port) in res.peers.take(40)) {
+                                try {
+                                    th.connectPeer(TcpEndpoint(ip, port))
+                                    injected++
+                                } catch (_: Throwable) {
+                                }
+                            }
+                            trace("http.connectPeer:$injected/${res.peers.size}")
+                            if (announceToast && injected > 0) {
+                                emitToast("HTTP直连发现 $injected 个真实节点（来自 ${res.okTrackers} 个 Tracker）")
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                } else if (announceToast) {
+                    emitToast(summary)
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     fun addTorrentBytes(torrentBytes: ByteArray): Boolean {
@@ -742,24 +753,27 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     fun boostTrackers(infoHash: String? = null) {
         engineExec.execute {
             if (infoHash != null) {
-                val th = findOwnedHandle(infoHash)
+                val hash = infoHash.lowercase(Locale.ROOT)
+                val th = findOwnedHandle(hash)
                 if (th != null) {
                     val added = injectTrackers(th)
-                    emitToast(if (added > 0) "已新增 $added 条优选 Tracker 并重连" else "Tracker 已是最新，已触发重连")
+                    emitToast(if (added > 0) "已新增 $added 条优选 Tracker 并启动直连探测" else "正在执行 HTTP/HTTPS 节点直连探测…")
                 }
+                triggerHttpPeerBoost(hash, announceToast = true)
             } else {
                 var n = 0
                 var totalAdded = 0
                 metas.keys.forEach { hash ->
                     val th = findOwnedHandle(hash) ?: return@forEach
                     totalAdded += injectTrackers(th)
+                    triggerHttpPeerBoost(hash, announceToast = false)
                     n++
                 }
                 emitToast(
                     when {
                         n == 0 -> "暂无运行中的任务"
-                        totalAdded > 0 -> "已为 $n 个任务新增 $totalAdded 条 Tracker 并重连"
-                        else -> "已为 $n 个任务触发重连加速"
+                        totalAdded > 0 -> "已为 $n 个任务新增 $totalAdded 条 Tracker 并启动直连探测"
+                        else -> "已为 $n 个任务触发直连节点探测"
                     }
                 )
             }
@@ -792,6 +806,7 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
         errors.remove(hash)
         speedHistories.remove(hash)
         lastReboostAt.remove(hash)
+        lastHttpProbeNote.remove(hash)
         cacheAttempted.remove(hash)
         persistMetas()
         engineExec.execute {
@@ -853,6 +868,7 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
             appendLine("引擎状态：$stateName")
             appendLine("DHT 节点：$dhtNodes")
             appendLine("Tracker 数：$trackersCount 条")
+            lastHttpProbeNote[hash]?.let { appendLine("直连探测：$it") }
             appendLine("种子 / 节点：${st?.numSeeds() ?: 0} / ${st?.numPeers() ?: 0}")
             appendLine("当前速率：↓ ${FormatUtils.speed(st?.downloadPayloadRate()?.toLong() ?: 0L)} / ↑ ${FormatUtils.speed(st?.uploadPayloadRate()?.toLong() ?: 0L)}")
             appendLine("累计传输：↓ ${FormatUtils.bytes(downloaded)} / ↑ ${FormatUtils.bytes(uploaded)}（分享率 ${FormatUtils.shareRatio(uploaded, downloaded)}）")
@@ -1224,6 +1240,7 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                                 if (stalled && now - last > 45_000L) {
                                     lastReboostAt[hash] = now
                                     injectTrackers(th)
+                                    triggerHttpPeerBoost(hash, announceToast = false)
                                 }
                             } catch (_: Throwable) {
                             }
