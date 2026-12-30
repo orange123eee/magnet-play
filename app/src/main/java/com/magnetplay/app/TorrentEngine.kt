@@ -18,7 +18,6 @@ import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
 import org.libtorrent4j.TorrentStatus
-import org.libtorrent4j.Vectors
 import org.libtorrent4j.alerts.AddTorrentAlert
 import org.libtorrent4j.alerts.Alert
 import org.libtorrent4j.alerts.AlertType
@@ -26,7 +25,6 @@ import org.libtorrent4j.alerts.MetadataReceivedAlert
 import org.libtorrent4j.alerts.SaveResumeDataAlert
 import org.libtorrent4j.alerts.TorrentErrorAlert
 import org.libtorrent4j.alerts.TorrentFinishedAlert
-import org.libtorrent4j.swig.create_torrent
 import org.libtorrent4j.swig.settings_pack
 import org.libtorrent4j.swig.torrent_flags_t
 import java.io.File
@@ -178,19 +176,10 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                         handles[hash] = th
                         val ti = th.torrentFile()
                         if (ti != null) {
-                            try {
-                                val bytes = Vectors.byte_vector2bytes(create_torrent(ti.swig()).generate().bencode())
-                                if (bytes != null && bytes.isNotEmpty()) {
-                                    val tf = repo.torrentFileFor(hash)
-                                    tf.writeBytes(bytes)
-                                    metas[hash]?.let { cur ->
-                                        metas[hash] = cur.copy(
-                                            name = ti.name().ifBlank { cur.name },
-                                            torrentFilePath = tf.absolutePath
-                                        )
-                                    }
-                                }
-                            } catch (_: Exception) {
+                            metas[hash]?.let { cur ->
+                                metas[hash] = cur.copy(
+                                    name = ti.name().ifBlank { cur.name }
+                                )
                             }
                             th.saveResumeData()
                             persistMetas()
