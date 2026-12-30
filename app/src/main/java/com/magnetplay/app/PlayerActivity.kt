@@ -61,6 +61,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var speedBtn: TextView
     private lateinit var aspectBtn: TextView
     private lateinit var rotateBtn: TextView
+    private lateinit var nextEpBtn: TextView
     private lateinit var gestureHud: TextView
     private lateinit var bufferOverlay: LinearLayout
     private lateinit var bufferText: TextView
@@ -70,6 +71,8 @@ class PlayerActivity : AppCompatActivity() {
     private var fileIndex: Int = 0
     private var streamUrl: String = ""
     private var videoTitle: String = ""
+    private var playlistVideos: List<FileEntry> = emptyList()
+    private var nextEpisodeEntry: FileEntry? = null
     private var isLocked: Boolean = false
     private var isLandscape: Boolean = true
     private var aspectModeIdx: Int = 0
@@ -141,8 +144,16 @@ class PlayerActivity : AppCompatActivity() {
         // Prepare sequential + head/tail moov priority once before launching ExoPlayer
         MagnetPlayApp.instance.engine.prepareStream(infoHash, fileIndex)
         streamUrl = MagnetPlayApp.instance.streamServer.streamUrlFor(infoHash, fileIndex)
+        playlistVideos = MagnetPlayApp.instance.engine.getSortedVideos(infoHash)
+        val curPos = playlistVideos.indexOfFirst { it.index == fileIndex }
+        nextEpisodeEntry = if (curPos >= 0 && curPos + 1 < playlistVideos.size) playlistVideos[curPos + 1] else null
+
+        val savedSpeed = MagnetPlayApp.instance.repo.loadPlaybackSpeed()
+        currentSpeedIdx = speedOptions.indices.minByOrNull { abs(speedOptions[it] - savedSpeed) } ?: 2
 
         setContentView(buildUi())
+        speedBtn.text = "${speedOptions[currentSpeedIdx]}×"
+        nextEpBtn.visibility = if (nextEpisodeEntry != null) View.VISIBLE else View.GONE
         initPlayer()
         handler.post(statsTicker)
     }
@@ -222,6 +233,7 @@ class PlayerActivity : AppCompatActivity() {
         titleCol.addView(titleTv)
         titleCol.addView(statsTv)
 
+        nextEpBtn = textChip("下一集 ⏭") { playNextEpisode() }
         speedBtn = textChip("1.0×") { cycleSpeed() }
         aspectBtn = textChip("适应") { cycleAspect() }
         rotateBtn = iconChip("↻") { toggleOrientation() }
@@ -230,6 +242,8 @@ class PlayerActivity : AppCompatActivity() {
 
         topBar.addView(backBtn)
         topBar.addView(titleCol)
+        topBar.addView(nextEpBtn)
+        topBar.addView(spacer(6))
         topBar.addView(speedBtn)
         topBar.addView(spacer(6))
         topBar.addView(aspectBtn)
@@ -293,6 +307,15 @@ class PlayerActivity : AppCompatActivity() {
             ).apply { topMargin = dp(10) }
         }
         bufferOverlay.addView(bufferText)
+        bufferOverlay.addView(textChip("⚡ 加速重连") {
+            MagnetPlayApp.instance.engine.boostTrackers(infoHash)
+            Toast.makeText(this, "已注入优选 Tracker 并触发重连", Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        })
 
         root.addView(playerView)
         root.addView(gestureLayer)
@@ -337,6 +360,10 @@ class PlayerActivity : AppCompatActivity() {
                     Player.STATE_ENDED -> {
                         bufferOverlay.visibility = View.GONE
                         MagnetPlayApp.instance.repo.savePlaybackPosition(infoHash, fileIndex, 0L)
+                        if (nextEpisodeEntry != null) {
+                            showHud("即将播放下一集：${nextEpisodeEntry!!.name.take(18)}", 2200)
+                            handler.postDelayed({ playNextEpisode() }, 2000L)
+                        }
                     }
                     else -> Unit
                 }
@@ -354,6 +381,7 @@ class PlayerActivity : AppCompatActivity() {
 
         player = exo
         playerView.player = exo
+        exo.playbackParameters = PlaybackParameters(speedOptions[currentSpeedIdx])
         exo.setMediaItem(MediaItem.fromUri(streamUrl))
         exo.prepare()
         exo.playWhenReady = true
@@ -479,8 +507,16 @@ class PlayerActivity : AppCompatActivity() {
         currentSpeedIdx = (currentSpeedIdx + 1) % speedOptions.size
         val sp = speedOptions[currentSpeedIdx]
         player?.playbackParameters = PlaybackParameters(sp)
+        MagnetPlayApp.instance.repo.savePlaybackSpeed(sp)
         speedBtn.text = "${sp}×"
         showHud("倍速 ${sp}×", 900)
+    }
+
+    private fun playNextEpisode() {
+        val next = nextEpisodeEntry ?: return
+        MagnetPlayApp.instance.repo.savePlaybackPosition(infoHash, fileIndex, 0L)
+        launch(this, infoHash, next.index, next.name)
+        finish()
     }
 
     private fun cycleAspect() {

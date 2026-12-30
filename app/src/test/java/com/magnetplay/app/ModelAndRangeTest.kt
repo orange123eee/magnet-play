@@ -66,4 +66,58 @@ class ModelAndRangeTest {
         assertEquals("video/mp4", MagnetUtils.guessMimeType("movie.mp4"))
         assertEquals("video/x-matroska", MagnetUtils.guessMimeType("movie.mkv"))
     }
+
+    @Test
+    fun naturalCompareSortsEpisodesProperly() {
+        val list = listOf("EP10.mp4", "EP2.mp4", "EP1.mp4", "ep3.mkv")
+        val sorted = list.sortedWith { a, b -> FormatUtils.naturalCompare(a, b) }
+        assertEquals(listOf("EP1.mp4", "EP2.mp4", "ep3.mkv", "EP10.mp4"), sorted)
+    }
+
+    @Test
+    fun sortAndFilterTasksWorks() {
+        val base = TaskSnapshot(
+            infoHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            name = "Alpha Movie",
+            magnetUri = "",
+            totalSize = 100L,
+            downloadedSize = 50L,
+            progress = 0.5f,
+            downloadRate = 1000L,
+            uploadRate = 0L,
+            numSeeds = 2,
+            numPeers = 4,
+            stateLabel = "下载中",
+            isPaused = false,
+            isFinished = false,
+            hasMetadata = true,
+            isSequential = false,
+            errorMsg = "",
+            saveDir = "",
+            primaryVideoIndex = 0,
+            fileCount = 1,
+            addedAt = 10L
+        )
+        val fast = base.copy(
+            infoHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            name = "Beta Show",
+            totalSize = 500L,
+            progress = 1f,
+            downloadRate = 5000L,
+            isFinished = true,
+            addedAt = 5L
+        )
+        assertEquals(listOf(fast, base), FormatUtils.sortAndFilterTasks(listOf(base, fast), TaskFilter.ALL, TaskSort.SPEED, ""))
+        assertEquals(listOf(base), FormatUtils.sortAndFilterTasks(listOf(base, fast), TaskFilter.ACTIVE, TaskSort.NEWEST, ""))
+        assertEquals(listOf(fast), FormatUtils.sortAndFilterTasks(listOf(base, fast), TaskFilter.ALL, TaskSort.NEWEST, "beta"))
+    }
+
+    @Test
+    fun torrentCacheValidatorRejectsHtmlAndAcceptsBencode() {
+        val urls = TorrentCacheResolver.cacheUrlsFor("167ab95ef62d1e8f6662f8d19a4b1c7fd83fa291")
+        assertTrue(urls.any { it.contains("167AB95EF62D1E8F6662F8D19A4B1C7FD83FA291.torrent") })
+        assertTrue(!TorrentCacheResolver.isValidTorrentBytes("<html>not found</html>".toByteArray()))
+        val fake = ("d8:announce10:http://a/e4:info" + "x".repeat(80) + "e").toByteArray()
+        assertTrue(TorrentCacheResolver.isValidTorrentBytes(fake))
+    }
 }

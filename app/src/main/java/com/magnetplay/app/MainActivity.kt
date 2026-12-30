@@ -13,8 +13,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.StatFs
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
@@ -50,9 +53,15 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
     private lateinit var clipTextTv: TextView
     private lateinit var emptyBox: LinearLayout
     private lateinit var recyclerView: RecyclerView
+    private lateinit var searchBar: LinearLayout
+    private lateinit var searchInput: EditText
+    private lateinit var sortBtn: TextView
+    private lateinit var quickBar: LinearLayout
     private val filterChips = HashMap<TaskFilter, TextView>()
 
     private var currentFilter = TaskFilter.ALL
+    private var currentSort = TaskSort.NEWEST
+    private var searchQuery: String = ""
     private var allSnapshots: List<TaskSnapshot> = emptyList()
     private var lastClipboardMagnet: String? = null
     private var dismissedClipboardMagnet: String? = null
@@ -139,15 +148,25 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
         brandCol.addView(titleTv)
         brandCol.addView(statsTv)
 
+        val btnSearchToggle = headerIconButton("🔍") {
+            val next = if (searchBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            searchBar.visibility = next
+            if (next == View.GONE && searchInput.text.isNotEmpty()) {
+                searchInput.setText("")
+            }
+        }
         val btnBoostAll = headerIconButton("⚡") {
+            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             engine.boostTrackers(null)
         }
         val btnSettings = headerIconButton("⚙") {
             showSettingsSheet()
         }
         header.addView(brandCol)
+        header.addView(btnSearchToggle)
+        header.addView(spacer(6))
         header.addView(btnBoostAll)
-        header.addView(spacer(8))
+        header.addView(spacer(6))
         header.addView(btnSettings)
 
         // Clipboard auto-detect banner
@@ -207,6 +226,68 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
         clipBanner.addView(clipCol)
         clipBanner.addView(clipAddBtn)
         clipBanner.addView(clipCloseBtn)
+
+        // Toggleable search & sort bar
+        searchBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(14), dp(2), dp(14), dp(6))
+        }
+        searchInput = EditText(this).apply {
+            hint = "搜索任务名或 InfoHash…"
+            setHintTextColor(Color.parseColor("#475569"))
+            setTextColor(Color.parseColor("#F8FAFC"))
+            textSize = 13f
+            isSingleLine = true
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = roundBg(Color.parseColor("#101829"), 12, Color.parseColor("#24324C"), 1)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    searchQuery = s?.toString().orEmpty()
+                    renderList()
+                }
+            })
+        }
+        sortBtn = makeActionChip("排序：最新", false) {
+            currentSort = when (currentSort) {
+                TaskSort.NEWEST -> TaskSort.SPEED
+                TaskSort.SPEED -> TaskSort.PROGRESS
+                TaskSort.PROGRESS -> TaskSort.SIZE
+                TaskSort.SIZE -> TaskSort.NEWEST
+            }
+            sortBtn.text = when (currentSort) {
+                TaskSort.NEWEST -> "排序：最新"
+                TaskSort.SPEED -> "排序：速度"
+                TaskSort.PROGRESS -> "排序：进度"
+                TaskSort.SIZE -> "排序：大小"
+            }
+            renderList()
+        }
+        searchBar.addView(searchInput)
+        searchBar.addView(spacer(8))
+        searchBar.addView(sortBtn)
+
+        // Global quick action bar (shown when tasks exist)
+        quickBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(14), dp(0), dp(14), dp(6))
+        }
+        quickBar.addView(makeMiniChip("全部继续") {
+            engine.resumeAll()
+            DownloadService.ensureRunning(this)
+        })
+        quickBar.addView(spacer(6))
+        quickBar.addView(makeMiniChip("全部暂停") { engine.pauseAll() })
+        quickBar.addView(spacer(6))
+        quickBar.addView(makeMiniChip("清理已完成") { confirmCleanCompleted() })
+        quickBar.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        quickBar.addView(makeMiniChip("网络体检") { showNetworkDiagnosticsSheet() })
 
         // Filter chips
         val chipRow = LinearLayout(this).apply {
@@ -305,8 +386,10 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
             ).apply { topMargin = dp(18) }
         }
         emptyBtnRow.addView(makeActionChip("粘贴磁力", true) { showAddDialog() })
-        emptyBtnRow.addView(spacer(10))
+        emptyBtnRow.addView(spacer(8))
         emptyBtnRow.addView(makeActionChip("导入 .torrent", false) { launchTorrentPicker() })
+        emptyBtnRow.addView(spacer(8))
+        emptyBtnRow.addView(makeActionChip("网络体检", false) { showNetworkDiagnosticsSheet() })
         emptyBox.addView(emptyBtnRow)
 
         contentFrame.addView(recyclerView)
@@ -314,7 +397,9 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
 
         column.addView(header)
         column.addView(clipBanner)
+        column.addView(searchBar)
         column.addView(chipRow)
+        column.addView(quickBar)
         column.addView(contentFrame)
 
         // Extended FAB
@@ -355,14 +440,10 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
     }
 
     private fun renderList() {
-        val filtered = when (currentFilter) {
-            TaskFilter.ALL -> allSnapshots
-            TaskFilter.ACTIVE -> allSnapshots.filter { !it.isPaused && !it.isFinished }
-            TaskFilter.COMPLETED -> allSnapshots.filter { it.isFinished }
-            TaskFilter.PAUSED -> allSnapshots.filter { it.isPaused && !it.isFinished }
-        }
+        val filtered = FormatUtils.sortAndFilterTasks(allSnapshots, currentFilter, currentSort, searchQuery)
         adapter.submitList(filtered)
         emptyBox.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+        quickBar.visibility = if (allSnapshots.isNotEmpty()) View.VISIBLE else View.GONE
     }
 
     private fun updateChipStyles() {
@@ -589,8 +670,9 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
         val options = arrayOf(
             if (snap.isSequential) "关闭顺序下载（恢复高速分片）" else "开启顺序下载（适合边下边播）",
             "追加优选 Tracker 并重连加速",
-            "复制磁力链接",
-            "查看保存目录",
+            "任务详情与诊断",
+            "复制原始磁力 / Hash",
+            "复制完整加速磁力（含优选 Tracker）",
             "删除任务"
         )
         AlertDialog.Builder(this)
@@ -600,16 +682,170 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
                     0 -> engine.toggleSequential(snap.infoHash)
                     1 -> engine.boostTrackers(snap.infoHash)
                     2 -> {
+                        val report = engine.getTaskDiagnostics(snap.infoHash)
+                        AlertDialog.Builder(this)
+                            .setTitle("任务诊断")
+                            .setMessage(report)
+                            .setPositiveButton("复制诊断") { _, _ ->
+                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("diag", report))
+                                Toast.makeText(this, "已复制诊断信息", Toast.LENGTH_SHORT).show()
+                            }
+                            .setNegativeButton("关闭", null)
+                            .show()
+                    }
+                    3 -> {
                         val uri = snap.magnetUri.ifBlank { "magnet:?xt=urn:btih:${snap.infoHash}" }
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("magnet", uri))
                         Toast.makeText(this, "已复制磁力链接", Toast.LENGTH_SHORT).show()
                     }
-                    3 -> Toast.makeText(this, snap.saveDir, Toast.LENGTH_LONG).show()
-                    4 -> confirmDelete(snap)
+                    4 -> {
+                        val base = snap.magnetUri.ifBlank { "magnet:?xt=urn:btih:${snap.infoHash}" }
+                        val boosted = MagnetUtils.appendTrackers(base, TrackerBooster.getTrackers(this).take(25))
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("magnet", boosted))
+                        Toast.makeText(this, "已复制带加速 Tracker 的磁力链接", Toast.LENGTH_SHORT).show()
+                    }
+                    5 -> confirmDelete(snap)
                 }
             }
             .show()
+    }
+
+    private fun confirmCleanCompleted() {
+        val count = allSnapshots.count { it.isFinished }
+        if (count == 0) {
+            Toast.makeText(this, "暂无已完成任务可清理", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cb = CheckBox(this).apply {
+            text = "同时删除已下载的本地文件"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            isChecked = false
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("清理 $count 个已完成任务？")
+            .setView(cb)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("清理") { _, _ ->
+                val removed = engine.removeCompletedTasks(cb.isChecked)
+                Toast.makeText(this, "已清理 $removed 个任务", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun showNetworkDiagnosticsSheet() {
+        val dialog = BottomSheetDialog(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(24))
+            background = roundBg(Color.parseColor("#0C1220"), 20, Color.parseColor("#1F2B42"), 1)
+        }
+        box.addView(TextView(this).apply {
+            text = "网络与节点体检"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
+        })
+        val summaryTv = TextView(this).apply {
+            text = "当前 DHT 节点：${engine.dhtNodes}  ·  正在探测 Tracker 与缓存站…"
+            textSize = 12f
+            setTextColor(Color.parseColor("#38BDF8"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        box.addView(summaryTv)
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        val loadingBar = ProgressBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(12)
+                bottomMargin = dp(12)
+            }
+        }
+        listBox.addView(loadingBar)
+        box.addView(listBox)
+
+        val closeBtn = makeActionChip("关闭", true) { dialog.dismiss() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+        }
+        box.addView(closeBtn)
+        dialog.setContentView(box)
+        dialog.show()
+
+        ioExec.execute {
+            val probes = TorrentCacheResolver.runNetworkDiagnostics(this)
+            runOnUiThread {
+                listBox.removeAllViews()
+                val okCount = probes.count { it.ok }
+                summaryTv.text = "当前 DHT 节点：${engine.dhtNodes}  ·  连通 $okCount / ${probes.size} 项"
+                for (p in probes) {
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = roundBg(Color.parseColor("#101829"), 10, Color.parseColor("#1A263D"), 1)
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(6) }
+                    }
+                    val dot = TextView(this).apply {
+                        text = if (p.ok) "●" else "●"
+                        textSize = 12f
+                        setTextColor(if (p.ok) Color.parseColor("#34D399") else Color.parseColor("#FB7185"))
+                        setPadding(0, 0, dp(8), 0)
+                    }
+                    val col = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    col.addView(TextView(this).apply {
+                        text = p.name
+                        textSize = 13f
+                        setTextColor(Color.parseColor("#E2E8F0"))
+                    })
+                    col.addView(TextView(this).apply {
+                        text = p.detail
+                        textSize = 11f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                    })
+                    val lat = TextView(this).apply {
+                        text = if (p.latencyMs > 0L) "${p.latencyMs}ms" else ""
+                        textSize = 11f
+                        setTextColor(Color.parseColor("#64748B"))
+                    }
+                    row.addView(dot)
+                    row.addView(col)
+                    row.addView(lat)
+                    listBox.addView(row)
+                }
+                val tip = if (engine.dhtNodes <= 0L) {
+                    "提示：DHT 为 0 可能是网络/代理拦截了 UDP，请尝试开关梯子或切换到支持 UDP 的节点。"
+                } else {
+                    "提示：DHT 正常，若某任务长期 0 节点，通常是该资源本身已无人做种。"
+                }
+                listBox.addView(TextView(this).apply {
+                    text = tip
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#FBBF24"))
+                    setPadding(dp(4), dp(6), dp(4), 0)
+                })
+            }
+        }
     }
 
     private fun confirmDelete(snap: TaskSnapshot) {
@@ -690,7 +926,12 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(14) }
         }
-        btnRow.addView(makeActionChip("刷新在线 Tracker", false) {
+        btnRow.addView(makeActionChip("网络体检", false) {
+            dialog.dismiss()
+            showNetworkDiagnosticsSheet()
+        })
+        btnRow.addView(spacer(8))
+        btnRow.addView(makeActionChip("刷新 Tracker", false) {
             Toast.makeText(this, "正在拉取最新高速 Tracker…", Toast.LENGTH_SHORT).show()
             ioExec.execute {
                 try {
@@ -706,11 +947,15 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
                 }
             }
         })
-        btnRow.addView(spacer(10))
-        btnRow.addView(makeActionChip("检查更新 v${BuildConfig.VERSION_NAME}", false) {
-            checkForUpdatesInteractive()
-        })
         box.addView(btnRow)
+        box.addView(makeActionChip("检查更新 v${BuildConfig.VERSION_NAME}", false) {
+            checkForUpdatesInteractive()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        })
 
         val saveBtn = makeActionChip("保存设置", true) {
             val next = AppSettings(
@@ -923,14 +1168,27 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
         return sw
     }
 
-    private fun headerIconButton(symbol: String, onClick: () -> Unit): TextView = TextView(this).apply {
+    private fun headerIconButton(symbol: String, onClick: (View) -> Unit): TextView = TextView(this).apply {
         text = symbol
         textSize = 16f
         gravity = Gravity.CENTER
         setTextColor(Color.parseColor("#E2E8F0"))
         background = roundBg(Color.parseColor("#101829"), 12, Color.parseColor("#1F2B42"), 1)
         layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-        setOnClickListener { onClick() }
+        setOnClickListener { onClick(it) }
+    }
+
+    private fun makeMiniChip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 11f
+        gravity = Gravity.CENTER
+        setTextColor(Color.parseColor("#94A3B8"))
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        background = roundBg(Color.parseColor("#0C1220"), 10, Color.parseColor("#1F2B42"), 1)
+        setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            onClick()
+        }
     }
 
     private fun makeActionChip(label: String, primary: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {

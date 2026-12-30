@@ -6,6 +6,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -233,10 +234,19 @@ class TaskAdapter(
         holder.btnFiles.isEnabled = item.hasMetadata
         holder.btnFiles.alpha = if (item.hasMetadata) 1f else 0.45f
 
-        holder.btnPlay.setOnClickListener { onPlay(item) }
-        holder.btnPause.setOnClickListener { onTogglePause(item) }
+        holder.btnPlay.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            onPlay(item)
+        }
+        holder.btnPause.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            onTogglePause(item)
+        }
         holder.btnFiles.setOnClickListener { onOpenFiles(item) }
-        holder.btnBoost.setOnClickListener { onBoost(item) }
+        holder.btnBoost.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            onBoost(item)
+        }
         holder.btnMore.setOnClickListener { onMore(item) }
         holder.itemView.setOnClickListener {
             if (canPlay) onPlay(item) else if (item.hasMetadata) onOpenFiles(item) else onMore(item)

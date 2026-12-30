@@ -4,6 +4,7 @@ import java.net.URLEncoder
 import java.util.Locale
 
 enum class TaskFilter { ALL, ACTIVE, COMPLETED, PAUSED }
+enum class TaskSort { NEWEST, SPEED, PROGRESS, SIZE }
 
 data class FileEntry(
     val index: Int,
@@ -205,5 +206,51 @@ object FormatUtils {
         val first = (absStart / pieceLength).toInt().coerceIn(0, numPieces - 1)
         val last = (absEnd / pieceLength).toInt().coerceIn(first, numPieces - 1)
         return first..last
+    }
+
+    private val NAT_CHUNK_RE = Regex("(\\d+|\\D+)")
+
+    /** Natural alphanumeric comparator so "EP2.mp4" sorts before "EP10.mp4". */
+    fun naturalCompare(a: String, b: String): Int {
+        val ca = NAT_CHUNK_RE.findAll(a.lowercase(Locale.ROOT)).map { it.value }.toList()
+        val cb = NAT_CHUNK_RE.findAll(b.lowercase(Locale.ROOT)).map { it.value }.toList()
+        val n = minOf(ca.size, cb.size)
+        for (i in 0 until n) {
+            val xa = ca[i]
+            val xb = cb[i]
+            if (xa == xb) continue
+            val na = xa.toLongOrNull()
+            val nb = xb.toLongOrNull()
+            val cmp = if (na != null && nb != null) na.compareTo(nb) else xa.compareTo(xb)
+            if (cmp != 0) return cmp
+        }
+        return ca.size.compareTo(cb.size)
+    }
+
+    fun sortAndFilterTasks(
+        items: List<TaskSnapshot>,
+        filter: TaskFilter,
+        sort: TaskSort,
+        query: String
+    ): List<TaskSnapshot> {
+        val q = query.trim().lowercase(Locale.ROOT)
+        val filtered = items.filter { item ->
+            val matchFilter = when (filter) {
+                TaskFilter.ALL -> true
+                TaskFilter.ACTIVE -> !item.isPaused && !item.isFinished
+                TaskFilter.COMPLETED -> item.isFinished
+                TaskFilter.PAUSED -> item.isPaused && !item.isFinished
+            }
+            val matchQuery = q.isEmpty() ||
+                item.name.lowercase(Locale.ROOT).contains(q) ||
+                item.infoHash.lowercase(Locale.ROOT).contains(q)
+            matchFilter && matchQuery
+        }
+        return when (sort) {
+            TaskSort.NEWEST -> filtered.sortedByDescending { it.addedAt }
+            TaskSort.SPEED -> filtered.sortedWith(compareByDescending<TaskSnapshot> { it.downloadRate }.thenByDescending { it.addedAt })
+            TaskSort.PROGRESS -> filtered.sortedWith(compareByDescending<TaskSnapshot> { it.progress }.thenByDescending { it.addedAt })
+            TaskSort.SIZE -> filtered.sortedWith(compareByDescending<TaskSnapshot> { it.totalSize }.thenByDescending { it.addedAt })
+        }
     }
 }

@@ -122,4 +122,12 @@ class TaskRepository(context: Context) {
     fun loadPlaybackPosition(infoHash: String, fileIndex: Int): Long {
         return posPrefs.getLong("${infoHash.lowercase()}:$fileIndex", 0L)
     }
+
+    fun savePlaybackSpeed(speed: Float) {
+        settingsPrefs.edit().putFloat("playbackSpeed", speed.coerceIn(0.5f, 3.0f)).apply()
+    }
+
+    fun loadPlaybackSpeed(): Float {
+        return settingsPrefs.getFloat("playbackSpeed", 1.0f).coerceIn(0.5f, 3.0f)
+    }
 }
