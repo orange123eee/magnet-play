@@ -120,4 +120,13 @@ class ModelAndRangeTest {
         val fake = ("d8:announce10:http://a/e4:info" + "x".repeat(80) + "e").toByteArray()
         assertTrue(TorrentCacheResolver.isValidTorrentBytes(fake))
     }
+
+    @Test
+    fun displayNameAndShareRatioHelpers() {
+        val m = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big+Buck+Bunny&tr=udp://a"
+        assertEquals("Big Buck Bunny", MagnetUtils.extractDisplayName(m))
+        assertNull(MagnetUtils.extractDisplayName("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
+        assertEquals("0.00", FormatUtils.shareRatio(100L, 0L))
+        assertEquals("1.50", FormatUtils.shareRatio(1500L, 1000L))
+    }
 }

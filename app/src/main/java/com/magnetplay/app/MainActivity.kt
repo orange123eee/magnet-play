@@ -649,6 +649,16 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
                 textSize = 11f
                 setTextColor(Color.parseColor("#64748B"))
             })
+            infoCol.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000
+                progress = (f.progress * 1000f).toInt().coerceIn(0, 1000)
+                progressTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+                progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#1A263D"))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(3)
+                ).apply { topMargin = dp(4) }
+            })
             row.addView(cb)
             row.addView(infoCol)
             if (f.isVideo) {
@@ -960,6 +970,24 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
         box.addView(btnRow)
         box.addView(makeActionChip("检查更新 v${BuildConfig.VERSION_NAME}", false) {
             checkForUpdatesInteractive()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        })
+        box.addView(makeActionChip("查看引擎运行日志", false) {
+            val logText = engine.readEngineTrace()
+            AlertDialog.Builder(this)
+                .setTitle("引擎运行日志")
+                .setMessage(logText)
+                .setPositiveButton("复制") { _, _ ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("trace", logText))
+                    Toast.makeText(this, "已复制引擎日志", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("关闭", null)
+                .show()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,

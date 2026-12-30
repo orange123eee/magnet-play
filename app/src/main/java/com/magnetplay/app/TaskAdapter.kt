@@ -218,7 +218,9 @@ class TaskAdapter(
                 item.errorMsg.isNotBlank() -> Color.parseColor("#FB7185")
                 item.isFinished -> Color.parseColor("#34D399")
                 item.isPaused -> Color.parseColor("#64748B")
-                else -> Color.parseColor("#38BDF8")
+                item.numSeeds > 0 && item.downloadRate > 0L -> Color.parseColor("#38BDF8")
+                item.numSeeds > 0 -> Color.parseColor("#34D399")
+                else -> Color.parseColor("#FBBF24")
             }
         )
 

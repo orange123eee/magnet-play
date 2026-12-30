@@ -136,4 +136,12 @@ class TaskRepository(context: Context) {
     fun loadPlaybackSpeed(): Float {
         return settingsPrefs.getFloat("playbackSpeed", 1.0f).coerceIn(0.5f, 3.0f)
     }
+
+    fun saveAspectMode(modeIdx: Int) {
+        settingsPrefs.edit().putInt("aspectMode", modeIdx.coerceIn(0, 2)).apply()
+    }
+
+    fun loadAspectMode(): Int {
+        return settingsPrefs.getInt("aspectMode", 0).coerceIn(0, 2)
+    }
 }

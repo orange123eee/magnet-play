@@ -467,19 +467,37 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
         }
     }
 
-    private fun injectTrackers(th: TorrentHandle) {
-        val trackers = TrackerBooster.getTrackers(appContext).take(25)
-        trace("injectTrackers(${trackers.size})")
+    private fun injectTrackers(th: TorrentHandle): Int {
+        val existingUrls = try {
+            th.trackers()?.mapNotNull { it.url()?.trim()?.lowercase(Locale.ROOT) }?.toHashSet() ?: HashSet()
+        } catch (_: Throwable) {
+            HashSet()
+        }
+        val trackers = TrackerBooster.getTrackers(appContext).take(30)
+        var added = 0
         for (tr in trackers) {
+            if (tr.lowercase(Locale.ROOT) in existingUrls) continue
             try {
                 th.addTracker(AnnounceEntry(tr))
+                existingUrls.add(tr.lowercase(Locale.ROOT))
+                added++
             } catch (_: Throwable) {
             }
         }
         try {
-            trace("th.forceReannounce")
+            trace("th.forceReannounce(+$added)")
             th.forceReannounce(0)
         } catch (_: Throwable) {
+        }
+        return added
+    }
+
+    fun readEngineTrace(): String {
+        return try {
+            if (traceLogFile.isFile) traceLogFile.readText(Charsets.UTF_8).ifBlank { "暂无引擎日志" }
+            else "暂无引擎日志"
+        } catch (_: Throwable) {
+            "读取日志失败"
         }
     }
 
@@ -530,13 +548,7 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
             emitToast("该任务已在列表中")
             return false
         }
-        val displayName = Regex("[?&]dn=([^&]+)").find(rawMagnet)?.groupValues?.getOrNull(1)?.let {
-            try {
-                java.net.URLDecoder.decode(it, "UTF-8")
-            } catch (_: Exception) {
-                it
-            }
-        }?.ifBlank { null } ?: "正在获取元数据 (${hash.take(8)})"
+        val displayName = MagnetUtils.extractDisplayName(rawMagnet) ?: "正在获取元数据 (${hash.take(8)})"
 
         // Keep initial magnet URI compact (≤15 trackers); AddTorrentAlert appends the full list safely
         val boosted = if (cfg.autoBoostTrackers) {
@@ -673,19 +685,22 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     fun togglePause(infoHash: String) {
         val hash = infoHash.lowercase(Locale.ROOT)
         engineExec.execute {
-            val th = handles[hash] ?: return@execute
-            if (!th.isValid) return@execute
-            val st = th.status() ?: return@execute
-            val paused = st.flags().and_(TorrentFlags.PAUSED).non_zero()
-            if (paused) {
-                th.resume()
-                metas[hash]?.let { metas[hash] = it.copy(isPaused = false) }
-            } else {
-                th.pause()
-                th.saveResumeData()
-                metas[hash]?.let { metas[hash] = it.copy(isPaused = true) }
+            try {
+                val th = findOwnedHandle(hash) ?: return@execute
+                val st = th.status() ?: return@execute
+                val paused = st.flags().and_(TorrentFlags.PAUSED).non_zero()
+                if (paused) {
+                    safeModeTriggered = false
+                    th.resume()
+                    metas[hash]?.let { metas[hash] = it.copy(isPaused = false) }
+                } else {
+                    th.pause()
+                    if (st.state() != TorrentStatus.State.DOWNLOADING_METADATA) th.saveResumeData()
+                    metas[hash]?.let { metas[hash] = it.copy(isPaused = true) }
+                }
+                persistMetas()
+            } catch (_: Throwable) {
             }
-            persistMetas()
         }
     }
 
@@ -694,11 +709,14 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     }
 
     private fun pauseAllInternal() {
-        handles.forEach { (hash, th) ->
-            if (th.isValid) {
+        metas.keys.forEach { hash ->
+            try {
+                val th = findOwnedHandle(hash) ?: return@forEach
+                val st = th.status()
                 th.pause()
-                th.saveResumeData()
+                if (st != null && st.state() != TorrentStatus.State.DOWNLOADING_METADATA) th.saveResumeData()
                 metas[hash]?.let { metas[hash] = it.copy(isPaused = true) }
+            } catch (_: Throwable) {
             }
         }
         persistMetas()
@@ -706,10 +724,13 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
 
     fun resumeAll() {
         engineExec.execute {
-            handles.forEach { (hash, th) ->
-                if (th.isValid) {
+            safeModeTriggered = false
+            metas.keys.forEach { hash ->
+                try {
+                    val th = findOwnedHandle(hash) ?: return@forEach
                     th.resume()
                     metas[hash]?.let { metas[hash] = it.copy(isPaused = false) }
+                } catch (_: Throwable) {
                 }
             }
             persistMetas()
@@ -719,20 +740,26 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     fun boostTrackers(infoHash: String? = null) {
         engineExec.execute {
             if (infoHash != null) {
-                val th = handles[infoHash.lowercase(Locale.ROOT)]
-                if (th != null && th.isValid) {
-                    injectTrackers(th)
-                    emitToast("已追加优选 Tracker 并触发重连加速")
+                val th = findOwnedHandle(infoHash)
+                if (th != null) {
+                    val added = injectTrackers(th)
+                    emitToast(if (added > 0) "已新增 $added 条优选 Tracker 并重连" else "Tracker 已是最新，已触发重连")
                 }
             } else {
                 var n = 0
-                handles.values.forEach { th ->
-                    if (th.isValid) {
-                        injectTrackers(th)
-                        n++
-                    }
+                var totalAdded = 0
+                metas.keys.forEach { hash ->
+                    val th = findOwnedHandle(hash) ?: return@forEach
+                    totalAdded += injectTrackers(th)
+                    n++
                 }
-                emitToast(if (n > 0) "已为 $n 个任务注入优选 Tracker 加速" else "暂无运行中的任务")
+                emitToast(
+                    when {
+                        n == 0 -> "暂无运行中的任务"
+                        totalAdded > 0 -> "已为 $n 个任务新增 $totalAdded 条 Tracker 并重连"
+                        else -> "已为 $n 个任务触发重连加速"
+                    }
+                )
             }
         }
     }
@@ -740,18 +767,20 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     fun toggleSequential(infoHash: String) {
         val hash = infoHash.lowercase(Locale.ROOT)
         engineExec.execute {
-            val th = handles[hash] ?: return@execute
-            if (!th.isValid) return@execute
-            val cur = metas[hash]?.isSequential ?: false
-            if (cur) {
-                th.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                emitToast("已切换为常规高速分片模式")
-            } else {
-                th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                emitToast("已开启顺序下载（适合边下边播）")
+            try {
+                val th = findOwnedHandle(hash) ?: return@execute
+                val cur = metas[hash]?.isSequential ?: false
+                if (cur) {
+                    th.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                    emitToast("已切换为常规高速分片模式")
+                } else {
+                    th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                    emitToast("已开启顺序下载（适合边下边播）")
+                }
+                metas[hash]?.let { metas[hash] = it.copy(isSequential = !cur) }
+                persistMetas()
+            } catch (_: Throwable) {
             }
-            metas[hash]?.let { metas[hash] = it.copy(isSequential = !cur) }
-            persistMetas()
         }
     }
 
@@ -793,12 +822,26 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     fun getTaskDiagnostics(infoHash: String): String {
         val hash = infoHash.lowercase(Locale.ROOT)
         val meta = metas[hash]
-        val th = handles[hash]
-        val st = if (th != null && th.isValid) th.status() else null
+        val th = findOwnedHandle(hash)
+        val st = try {
+            th?.status()
+        } catch (_: Throwable) {
+            null
+        }
         val trackersCount = try {
             th?.trackers()?.size ?: 0
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             0
+        }
+        val uploaded = try {
+            st?.allTimeUpload() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        val downloaded = try {
+            st?.allTimeDownload() ?: 0L
+        } catch (_: Throwable) {
+            0L
         }
         val stateName = st?.state()?.name ?: "未挂载"
         val err = errors[hash].orEmpty().ifBlank { "无" }
@@ -810,61 +853,71 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
             appendLine("Tracker 数：$trackersCount 条")
             appendLine("种子 / 节点：${st?.numSeeds() ?: 0} / ${st?.numPeers() ?: 0}")
             appendLine("当前速率：↓ ${FormatUtils.speed(st?.downloadPayloadRate()?.toLong() ?: 0L)} / ↑ ${FormatUtils.speed(st?.uploadPayloadRate()?.toLong() ?: 0L)}")
+            appendLine("累计传输：↓ ${FormatUtils.bytes(downloaded)} / ↑ ${FormatUtils.bytes(uploaded)}（分享率 ${FormatUtils.shareRatio(uploaded, downloaded)}）")
             appendLine("下载目录：${meta?.saveDir ?: defaultSaveDir.absolutePath}")
             append("最近错误：$err")
         }
     }
 
     fun getFiles(infoHash: String): List<FileEntry> {
-        val th = handles[infoHash.lowercase(Locale.ROOT)] ?: return emptyList()
-        if (!th.isValid) return emptyList()
-        val ti = th.torrentFile() ?: return emptyList()
-        val fs = ti.files() ?: return emptyList()
-        val count = fs.numFiles()
-        val progress = try {
-            th.fileProgress()
-        } catch (_: Exception) {
-            LongArray(count)
-        }
-        val priorities = try {
-            th.filePriorities()
-        } catch (_: Exception) {
-            Priority.array(Priority.DEFAULT, count)
-        }
-        val out = ArrayList<FileEntry>(count)
-        for (i in 0 until count) {
-            val name = fs.fileName(i).orEmpty()
-            val rel = fs.filePath(i).orEmpty()
-            val size = fs.fileSize(i)
-            val dl = progress.getOrNull(i) ?: 0L
-            val pri = priorities.getOrNull(i) ?: Priority.DEFAULT
-            out.add(
-                FileEntry(
-                    index = i,
-                    name = name,
-                    relativePath = rel,
-                    sizeBytes = size,
-                    downloadedBytes = dl,
-                    selected = pri != Priority.IGNORE,
-                    isVideo = MagnetUtils.isVideoFile(name)
+        return try {
+            val th = findOwnedHandle(infoHash) ?: return emptyList()
+            val st = th.status() ?: return emptyList()
+            if (st.state() == TorrentStatus.State.DOWNLOADING_METADATA) return emptyList()
+            val ti = th.torrentFile() ?: return emptyList()
+            val fs = ti.files() ?: return emptyList()
+            val count = fs.numFiles()
+            val progress = try {
+                th.fileProgress()
+            } catch (_: Throwable) {
+                LongArray(count)
+            }
+            val priorities = try {
+                th.filePriorities()
+            } catch (_: Throwable) {
+                Priority.array(Priority.DEFAULT, count)
+            }
+            val out = ArrayList<FileEntry>(count)
+            for (i in 0 until count) {
+                val name = fs.fileName(i).orEmpty()
+                val rel = fs.filePath(i).orEmpty()
+                val size = fs.fileSize(i)
+                val dl = progress.getOrNull(i) ?: 0L
+                val pri = priorities.getOrNull(i) ?: Priority.DEFAULT
+                out.add(
+                    FileEntry(
+                        index = i,
+                        name = name,
+                        relativePath = rel,
+                        sizeBytes = size,
+                        downloadedBytes = dl,
+                        selected = pri != Priority.IGNORE,
+                        isVideo = MagnetUtils.isVideoFile(name)
+                    )
                 )
-            )
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
         }
-        return out
     }
 
     fun setFileSelections(infoHash: String, selectedIndices: Set<Int>) {
         engineExec.execute {
-            val th = handles[infoHash.lowercase(Locale.ROOT)] ?: return@execute
-            if (!th.isValid) return@execute
-            val ti = th.torrentFile() ?: return@execute
-            val count = ti.numFiles()
-            val prios = Array(count) { idx ->
-                if (idx in selectedIndices) Priority.DEFAULT else Priority.IGNORE
+            try {
+                val th = findOwnedHandle(infoHash) ?: return@execute
+                val st = th.status() ?: return@execute
+                if (st.state() == TorrentStatus.State.DOWNLOADING_METADATA) return@execute
+                val ti = th.torrentFile() ?: return@execute
+                val count = ti.numFiles()
+                val prios = Array(count) { idx ->
+                    if (idx in selectedIndices) Priority.DEFAULT else Priority.IGNORE
+                }
+                th.prioritizeFiles(prios)
+                th.saveResumeData()
+                emitToast("已更新下载文件选择（${selectedIndices.size}/$count）")
+            } catch (_: Throwable) {
             }
-            th.prioritizeFiles(prios)
-            th.saveResumeData()
-            emitToast("已更新下载文件选择（${selectedIndices.size}/$count）")
         }
     }
 
@@ -880,21 +933,26 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
 
     /** Lightweight stream handle lookup for HTTP Range seeks without resetting piece deadlines. */
     fun getStreamFileHandle(infoHash: String, fileIndex: Int): StreamFileHandle? {
-        val hash = infoHash.lowercase(Locale.ROOT)
-        val th = handles[hash] ?: return null
-        if (!th.isValid) return null
-        val ti = th.torrentFile() ?: return null
-        val fs = ti.files() ?: return null
-        if (fileIndex < 0 || fileIndex >= fs.numFiles()) return null
-        return StreamFileHandle(
-            file = File(th.savePath(), fs.filePath(fileIndex)),
-            sizeBytes = fs.fileSize(fileIndex),
-            fileOffsetInTorrent = fs.fileOffset(fileIndex),
-            pieceLength = ti.pieceLength(),
-            numPieces = ti.numPieces(),
-            torrentHandle = th,
-            fileName = fs.fileName(fileIndex).orEmpty()
-        )
+        return try {
+            val hash = infoHash.lowercase(Locale.ROOT)
+            val th = findOwnedHandle(hash) ?: return null
+            val st = th.status() ?: return null
+            if (st.state() == TorrentStatus.State.DOWNLOADING_METADATA) return null
+            val ti = th.torrentFile() ?: return null
+            val fs = ti.files() ?: return null
+            if (fileIndex < 0 || fileIndex >= fs.numFiles()) return null
+            StreamFileHandle(
+                file = File(th.savePath(), fs.filePath(fileIndex)),
+                sizeBytes = fs.fileSize(fileIndex),
+                fileOffsetInTorrent = fs.fileOffset(fileIndex),
+                pieceLength = ti.pieceLength(),
+                numPieces = ti.numPieces(),
+                torrentHandle = th,
+                fileName = fs.fileName(fileIndex).orEmpty()
+            )
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /** Enable sequential streaming mode and prioritize head (2MB) + tail (1MB MP4 moov) for instant playback. */
@@ -999,24 +1057,30 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     }
 
     fun getFileProgressFraction(infoHash: String, fileIndex: Int): Pair<Float, Long> {
-        val th = handles[infoHash.lowercase(Locale.ROOT)] ?: return Pair(0f, 0L)
-        if (!th.isValid) return Pair(0f, 0L)
-        val ti = th.torrentFile() ?: return Pair(0f, 0L)
-        val size = ti.files().fileSize(fileIndex)
-        val done = try {
-            th.fileProgress().getOrNull(fileIndex) ?: 0L
-        } catch (_: Exception) {
-            0L
+        return try {
+            val th = findOwnedHandle(infoHash) ?: return Pair(0f, 0L)
+            val st = th.status() ?: return Pair(0f, 0L)
+            if (st.state() == TorrentStatus.State.DOWNLOADING_METADATA) return Pair(0f, st.downloadPayloadRate().toLong())
+            val ti = th.torrentFile() ?: return Pair(0f, 0L)
+            val size = ti.files().fileSize(fileIndex)
+            val done = th.fileProgress().getOrNull(fileIndex) ?: 0L
+            val frac = if (size > 0L) (done.toFloat() / size.toFloat()).coerceIn(0f, 1f) else 0f
+            val rate = st.downloadPayloadRate().toLong()
+            Pair(frac, rate)
+        } catch (_: Throwable) {
+            Pair(0f, 0L)
         }
-        val frac = if (size > 0L) (done.toFloat() / size.toFloat()).coerceIn(0f, 1f) else 0f
-        val rate = th.status()?.downloadPayloadRate()?.toLong() ?: 0L
-        return Pair(frac, rate)
     }
 
     fun findBestVideoIndex(infoHash: String): Int {
-        val th = handles[infoHash.lowercase(Locale.ROOT)] ?: return -1
-        if (!th.isValid) return -1
-        return findBestVideoIndex(th.torrentFile() ?: return -1)
+        return try {
+            val th = findOwnedHandle(infoHash) ?: return -1
+            val st = th.status() ?: return -1
+            if (st.state() == TorrentStatus.State.DOWNLOADING_METADATA) return -1
+            findBestVideoIndex(th.torrentFile() ?: return -1)
+        } catch (_: Throwable) {
+            -1
+        }
     }
 
     private fun findBestVideoIndex(ti: TorrentInfo): Int {

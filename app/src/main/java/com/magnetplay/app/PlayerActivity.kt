@@ -1,17 +1,21 @@
 package com.magnetplay.app
 
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
+import android.util.Rational
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -62,6 +66,8 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var aspectBtn: TextView
     private lateinit var rotateBtn: TextView
     private lateinit var nextEpBtn: TextView
+    private lateinit var episodesBtn: TextView
+    private lateinit var pipBtn: TextView
     private lateinit var gestureHud: TextView
     private lateinit var bufferOverlay: LinearLayout
     private lateinit var bufferText: TextView
@@ -150,10 +156,15 @@ class PlayerActivity : AppCompatActivity() {
 
         val savedSpeed = MagnetPlayApp.instance.repo.loadPlaybackSpeed()
         currentSpeedIdx = speedOptions.indices.minByOrNull { abs(speedOptions[it] - savedSpeed) } ?: 2
+        aspectModeIdx = MagnetPlayApp.instance.repo.loadAspectMode()
 
         setContentView(buildUi())
         speedBtn.text = "${speedOptions[currentSpeedIdx]}×"
+        aspectBtn.text = aspectLabels[aspectModeIdx]
+        playerView.resizeMode = aspectModes[aspectModeIdx]
         nextEpBtn.visibility = if (nextEpisodeEntry != null) View.VISIBLE else View.GONE
+        episodesBtn.visibility = if (playlistVideos.size > 1) View.VISIBLE else View.GONE
+        pipBtn.visibility = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) View.VISIBLE else View.GONE
         initPlayer()
         handler.post(statsTicker)
     }
@@ -233,7 +244,9 @@ class PlayerActivity : AppCompatActivity() {
         titleCol.addView(titleTv)
         titleCol.addView(statsTv)
 
+        episodesBtn = textChip("选集") { showEpisodesSheet() }
         nextEpBtn = textChip("下一集 ⏭") { playNextEpisode() }
+        pipBtn = textChip("小窗") { enterPipMode() }
         speedBtn = textChip("1.0×") { cycleSpeed() }
         aspectBtn = textChip("适应") { cycleAspect() }
         rotateBtn = iconChip("↻") { toggleOrientation() }
@@ -242,7 +255,11 @@ class PlayerActivity : AppCompatActivity() {
 
         topBar.addView(backBtn)
         topBar.addView(titleCol)
+        topBar.addView(episodesBtn)
+        topBar.addView(spacer(6))
         topBar.addView(nextEpBtn)
+        topBar.addView(spacer(6))
+        topBar.addView(pipBtn)
         topBar.addView(spacer(6))
         topBar.addView(speedBtn)
         topBar.addView(spacer(6))
@@ -522,8 +539,56 @@ class PlayerActivity : AppCompatActivity() {
     private fun cycleAspect() {
         aspectModeIdx = (aspectModeIdx + 1) % aspectModes.size
         playerView.resizeMode = aspectModes[aspectModeIdx]
+        MagnetPlayApp.instance.repo.saveAspectMode(aspectModeIdx)
         aspectBtn.text = aspectLabels[aspectModeIdx]
         showHud("画面：${aspectLabels[aspectModeIdx]}", 900)
+    }
+
+    private fun enterPipMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: Throwable) {
+                Toast.makeText(this, "当前系统不支持画中画小窗", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            topBar.visibility = View.GONE
+            playerView.useController = false
+            gestureHud.visibility = View.GONE
+        } else {
+            playerView.useController = !isLocked
+            topBar.visibility = if (isLocked) View.GONE else View.VISIBLE
+        }
+    }
+
+    private fun showEpisodesSheet() {
+        val latest = MagnetPlayApp.instance.engine.getSortedVideos(infoHash).ifEmpty { playlistVideos }
+        if (latest.isEmpty()) return
+        val labels = latest.mapIndexed { idx, f ->
+            val curMark = if (f.index == fileIndex) "▶ " else ""
+            val pct = (f.progress * 100f).toInt()
+            "$curMark${idx + 1}. ${f.name}  (${FormatUtils.bytes(f.sizeBytes)} · $pct%)"
+        }.toTypedArray()
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("选集播放（${latest.size}）")
+            .setItems(labels) { _, which ->
+                val target = latest[which]
+                if (target.index != fileIndex) {
+                    MagnetPlayApp.instance.repo.savePlaybackPosition(infoHash, fileIndex, player?.currentPosition ?: 0L)
+                    launch(this, infoHash, target.index, target.name)
+                    finish()
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
     }
 
     private fun toggleOrientation() {
@@ -610,11 +675,12 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         player?.let {
             if (it.currentPosition > 3000L) {
                 MagnetPlayApp.instance.repo.savePlaybackPosition(infoHash, fileIndex, it.currentPosition)
             }
-            it.pause()
+            if (!inPip) it.pause()
         }
     }
 

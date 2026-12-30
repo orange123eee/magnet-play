@@ -153,6 +153,15 @@ object MagnetUtils {
             else -> "application/octet-stream"
         }
     }
+
+    fun extractDisplayName(magnet: String): String? {
+        val raw = Regex("[?&]dn=([^&]+)").find(magnet)?.groupValues?.getOrNull(1) ?: return null
+        return try {
+            java.net.URLDecoder.decode(raw, "UTF-8").trim().ifBlank { null }
+        } catch (_: Exception) {
+            raw.trim().ifBlank { null }
+        }
+    }
 }
 
 object FormatUtils {
@@ -167,6 +176,12 @@ object FormatUtils {
     }
 
     fun speed(bps: Long): String = "${bytes(bps)}/s"
+
+    fun shareRatio(uploadedBytes: Long, downloadedBytes: Long): String {
+        if (downloadedBytes <= 0L) return "0.00"
+        val r = uploadedBytes.toDouble() / downloadedBytes.toDouble()
+        return String.format(Locale.US, "%.2f", r.coerceAtLeast(0.0))
+    }
 
     fun eta(remainingBytes: Long, rateBps: Long): String {
         if (remainingBytes <= 0L) return "已完成"
