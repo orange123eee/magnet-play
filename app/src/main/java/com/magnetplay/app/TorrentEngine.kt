@@ -627,7 +627,7 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                             var injected = 0
                             for ((ip, port) in res.peers.take(40)) {
                                 try {
-                                    th.connectPeer(TcpEndpoint(ip, port))
+                                    th.swig().connect_peer(TcpEndpoint(ip, port).swig())
                                     injected++
                                 } catch (_: Throwable) {
                                 }
