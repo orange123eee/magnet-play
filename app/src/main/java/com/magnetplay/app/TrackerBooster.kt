@@ -44,6 +44,7 @@ object TrackerBooster {
         "https://track3r.site:443/announce",
         "https://tracker.aburaya.live:443/announce",
         "https://tracker.jdx3.org:443/announce",
+        "https://tracker.foreverpirates.co:443/announce",
         "https://tracker.pmman.tech:443/announce",
         "https://t.213891.xyz:443/announce",
         "https://tracker.7471.top:443/announce",

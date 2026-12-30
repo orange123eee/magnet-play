@@ -358,6 +358,9 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                                         th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
                                     }
                                 }
+                                if (repo.loadSettings().autoBoostTrackers) {
+                                    injectTrackers(th)
+                                }
                             } catch (_: Throwable) {
                             }
                         }
@@ -573,65 +576,64 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
         }
         // Immediately reflect the new task card in UI (0ms feedback)
         pushSnapshotsAsync()
+        emitToast("正在极速解析元数据与节点…")
 
-        engineExec.execute {
-            try {
-                if (!started || !session.isRunning) {
-                    if (startError.isNotBlank()) {
-                        errors[hash] = startError
-                        emitToast("引擎未就绪：$startError")
-                        pushSnapshotsAsync()
-                    }
-                    return@execute
-                }
-                var flags = torrent_flags_t().or_(TorrentFlags.AUTO_MANAGED)
-                if (cfg.sequentialByDefault) flags = flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                lastReboostAt[hash] = System.currentTimeMillis()
-                markEngineActive()
-                trace("session.download.magnet:${hash.take(8)}:len=${boosted.length}")
-                session.download(boosted, saveDir, flags)
-                trace("session.download.done:${hash.take(8)}")
-                mainHandler.postDelayed({ clearCrashLock() }, 8000L)
-            } catch (t: Throwable) {
-                val msg = "${t.javaClass.simpleName}: ${t.message ?: "添加失败"}"
-                errors[hash] = msg
-                emitToast("添加失败: $msg")
-                pushSnapshotsAsync()
-            }
-        }
-        // Best-effort parallel .torrent cache fallback so bare magnets can resolve even if DHT is sparse
-        scheduleMetadataCacheFallback(hash)
-        emitToast("已添加磁力任务，正在多路连接节点…")
-        return true
-    }
-
-    private fun scheduleMetadataCacheFallback(hash: String) {
-        // Save cached .torrent safely to disk without doing a live remove+re-add (prevents libtorrent4j native race)
-        if (!cacheAttempted.add(hash)) return
+        // Pre-probe .torrent cache BEFORE session.download() (zero remove+re-add race, instant metadata!)
         cacheExec.execute {
-            try {
-                Thread.sleep(6000L)
-                val existing = handles[hash]
-                if (!metas.containsKey(hash)) return@execute
-                if (existing != null && existing.isValid && existing.torrentFile() != null) return@execute
-                val bytes = TorrentCacheResolver.tryFetchTorrentBytes(hash) ?: return@execute
-                val ti = TorrentInfo(bytes)
-                val resolvedHash = ti.infoHash().toHex().lowercase(Locale.ROOT)
-                if (resolvedHash != hash) return@execute
-                val tf = repo.torrentFileFor(hash)
-                tf.writeBytes(bytes)
-                engineExec.execute {
-                    val curMeta = metas[hash] ?: return@execute
-                    metas[hash] = curMeta.copy(
-                        name = ti.name().ifBlank { curMeta.name },
-                        torrentFilePath = tf.absolutePath
-                    )
-                    persistMetas()
-                    emitToast("已缓存到种子文件，重启任务后生效：${ti.name().ifBlank { hash.take(8) }}")
-                }
+            val cachedTi = try {
+                val bytes = TorrentCacheResolver.tryFetchTorrentBytes(hash, timeoutMs = 4000)
+                if (bytes != null) {
+                    val parsed = TorrentInfo(bytes)
+                    if (parsed.infoHash().toHex().lowercase(Locale.ROOT) == hash) {
+                        val tf = repo.torrentFileFor(hash)
+                        tf.writeBytes(bytes)
+                        parsed
+                    } else null
+                } else null
             } catch (_: Throwable) {
+                null
+            }
+
+            engineExec.execute {
+                try {
+                    val curMeta = metas[hash] ?: return@execute
+                    if (!started || !session.isRunning) {
+                        if (startError.isNotBlank()) {
+                            errors[hash] = startError
+                            emitToast("引擎未就绪：$startError")
+                            pushSnapshotsAsync()
+                        }
+                        return@execute
+                    }
+                    var flags = torrent_flags_t().or_(TorrentFlags.AUTO_MANAGED)
+                    if (cfg.sequentialByDefault) flags = flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                    lastReboostAt[hash] = System.currentTimeMillis()
+                    markEngineActive()
+                    if (cachedTi != null) {
+                        metas[hash] = curMeta.copy(
+                            name = cachedTi.name().ifBlank { curMeta.name },
+                            torrentFilePath = repo.torrentFileFor(hash).absolutePath
+                        )
+                        persistMetas()
+                        trace("session.download.cached:${hash.take(8)}")
+                        session.download(cachedTi, saveDir, null, null, null, flags)
+                        emitToast("⚡ 缓存秒解析：${cachedTi.name().ifBlank { hash.take(8) }}")
+                    } else {
+                        trace("session.download.magnet:${hash.take(8)}:len=${boosted.length}")
+                        session.download(boosted, saveDir, flags)
+                    }
+                    trace("session.download.done:${hash.take(8)}")
+                    pushSnapshotsAsync()
+                    mainHandler.postDelayed({ clearCrashLock() }, 8000L)
+                } catch (t: Throwable) {
+                    val msg = "${t.javaClass.simpleName}: ${t.message ?: "添加失败"}"
+                    errors[hash] = msg
+                    emitToast("添加失败: $msg")
+                    pushSnapshotsAsync()
+                }
             }
         }
+        return true
     }
 
     fun addTorrentBytes(torrentBytes: ByteArray): Boolean {
