@@ -43,8 +43,10 @@ jobs:
           if [ -n "$ANDROID_KEYSTORE_B64" ]; then
             echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
             echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          elif [ -f app/magnetplay-signing.keystore ]; then
+            echo "Using committed stable release keystore"
           else
-            # Generate a deterministic self-signed dev keystore only if repo secret is absent
+            # Fallback only if neither secret nor committed keystore exists
             keytool -genkeypair -v \
               -keystore app/magnetplay-signing.keystore \
               -storepass magnetplay -keypass magnetplay \
@@ -95,7 +97,7 @@ jobs:
               "apk_sha256": hashlib.sha256(apk_bytes).hexdigest(),
               "apk_url": f"{base}/MagnetPlay-arm64-v8a.apk",
               "commit": commit,
-              "notes": f"MagnetPlay v{vname}（启动自动检测新版本并弹窗提醒更新）",
+              "notes": f"MagnetPlay v{vname}（固定签名支持以后直接覆盖更新 · POSIX 磁盘模式防闪退 · 防循环崩溃保护 · 原生退出日志诊断）",
           }
           pathlib.Path("dist/update.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           print("APK_SIZE:", len(apk_bytes))

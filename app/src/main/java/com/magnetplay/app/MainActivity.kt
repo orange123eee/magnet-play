@@ -1159,17 +1159,58 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
 
     private fun showLastCrashIfPresent() {
         try {
+            val parts = ArrayList<String>()
             val f = MagnetPlayApp.crashLogFile(this)
-            if (!f.isFile || f.length() == 0L) return
-            val log = f.readText(Charsets.UTF_8)
+            if (f.isFile && f.length() > 0L) {
+                parts.add(f.readText(Charsets.UTF_8))
+            }
+            if (engine.safeModeTriggered) {
+                parts.add("【安全模式已启用】检测到上次解析任务时进程异常退出，已自动暂停所有任务防止循环闪退。")
+            }
+            // Capture native C++ crashes (SIGSEGV/SIGABRT) via Android 11+ HistoricalProcessExitReasons
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val exits = am?.getHistoricalProcessExitReasons(packageName, 0, 3).orEmpty()
+                val bad = exits.firstOrNull {
+                    it.reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE ||
+                        it.reason == android.app.ApplicationExitInfo.REASON_CRASH ||
+                        it.reason == android.app.ApplicationExitInfo.REASON_ANR
+                }
+                if (bad != null) {
+                    val reasonName = when (bad.reason) {
+                        android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE_CRASH (信号 ${bad.status})"
+                        android.app.ApplicationExitInfo.REASON_CRASH -> "JAVA_CRASH (${bad.status})"
+                        android.app.ApplicationExitInfo.REASON_ANR -> "ANR"
+                        else -> "REASON_${bad.reason}"
+                    }
+                    val prefs = getSharedPreferences("magnetplay_updater", Context.MODE_PRIVATE)
+                    val lastShownTs = prefs.getLong("last_exit_ts", 0L)
+                    if (bad.timestamp > lastShownTs) {
+                        prefs.edit().putLong("last_exit_ts", bad.timestamp).apply()
+                        val trace = try {
+                            bad.traceInputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(2000) }.orEmpty()
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        parts.add(
+                            "OS Exit: $reasonName\n" +
+                                "Desc: ${bad.description.orEmpty()}\n" +
+                                "Device: ${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})\n" +
+                                if (trace.isNotBlank()) "Trace:\n$trace" else ""
+                        )
+                    }
+                }
+            }
+            if (parts.isEmpty()) return
+            val report = parts.joinToString("\n\n---\n\n")
             AlertDialog.Builder(this)
                 .setTitle("检测到上次异常退出")
-                .setMessage(log.take(1500))
+                .setMessage(report.take(1500))
                 .setNegativeButton("清除") { _, _ -> f.delete() }
                 .setPositiveButton("复制日志") { _, _ ->
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("crash", log))
-                    Toast.makeText(this, "已复制崩溃日志，可发给我定位修复", Toast.LENGTH_SHORT).show()
+                    cm.setPrimaryClip(ClipData.newPlainText("crash", report))
+                    Toast.makeText(this, "已复制诊断日志，发给我即可精准修复", Toast.LENGTH_SHORT).show()
                     f.delete()
                 }
                 .show()

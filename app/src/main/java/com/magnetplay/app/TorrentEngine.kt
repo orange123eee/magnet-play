@@ -64,13 +64,27 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
         private set
 
     @Volatile
+    var safeModeTriggered: Boolean = false
+        private set
+
+    @Volatile
     private var lastGlobalTick = 0L
+
+    private val crashLockFile = File(appContext.filesDir, "engine_active.lock")
 
     init {
         // Pre-load saved task records synchronously so task history is never lost even if engine startup is delayed/fails
         try {
             repo.loadTasks().forEach { meta ->
                 metas[meta.infoHash] = meta
+            }
+            // Detect prior native crash (SIGSEGV/SIGABRT) during active torrent session to break crash loops
+            if (crashLockFile.isFile) {
+                safeModeTriggered = true
+                metas.forEach { (hash, meta) ->
+                    metas[hash] = meta.copy(isPaused = true)
+                }
+                repo.saveTasks(metas.values.toList())
             }
         } catch (_: Throwable) {
         }
@@ -202,15 +216,14 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                     setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), true)
                     setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), true)
                     setBoolean(settings_pack.bool_types.strict_end_game_mode.swigValue(), false)
-                    // Announce to ALL trackers & tiers simultaneously for dramatically faster peer discovery
+                    // Announce to ALL trackers & tiers simultaneously for faster discovery
                     setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
                     setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
                     setInteger(settings_pack.int_types.alert_queue_size.swigValue(), 2000)
-                    setInteger(settings_pack.int_types.connection_speed.swigValue(), 80)
+                    setInteger(settings_pack.int_types.connection_speed.swigValue(), 30)
                     setInteger(settings_pack.int_types.request_timeout.swigValue(), 12)
                     setInteger(settings_pack.int_types.peer_connect_timeout.swigValue(), 10)
-                    setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), 1500)
-                    setInteger(settings_pack.int_types.aio_threads.swigValue(), 4)
+                    setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), 1000)
                     setDhtBootstrapNodes(
                         "router.bittorrent.com:6881," +
                             "router.utorrent.com:6881," +
@@ -226,18 +239,43 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                     uploadRateLimit(cfg.uploadLimitKbps * 1024)
                 }
 
+                // Use POSIX disk I/O instead of mmap to prevent SIGSEGV/SIGBUS on Android FUSE / Scoped Storage
+                val params = SessionParams(sp).apply {
+                    setPosixDiskIO()
+                }
                 session.addListener(alertListener)
-                session.start(SessionParams(sp))
+                session.start(params)
                 started = true
                 startError = ""
+                if (safeModeTriggered) {
+                    emitToast("检测到上次异常退出，已暂停所有任务防止循环闪退")
+                } else if (metas.values.any { !it.isPaused }) {
+                    markEngineActive()
+                }
                 restoreSavedTasks()
                 scheduleTick()
+                // Clear crash lock after 8s of healthy operation
+                mainHandler.postDelayed({ clearCrashLock() }, 8000L)
             } catch (t: Throwable) {
                 started = false
                 startError = "${t.javaClass.simpleName}: ${t.message.orEmpty()}".take(180)
                 emitToast("引擎启动失败: $startError")
                 pushSnapshotsAsync()
             }
+        }
+    }
+
+    private fun markEngineActive() {
+        try {
+            crashLockFile.writeText(System.currentTimeMillis().toString(), Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun clearCrashLock() {
+        try {
+            if (crashLockFile.isFile) crashLockFile.delete()
+        } catch (_: Throwable) {
         }
     }
 
@@ -251,69 +289,82 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
         )
 
         override fun alert(alert: Alert<*>) {
+            // Keep alertsLoop strictly non-blocking: dispatch all mutating calls & I/O to engineExec
             try {
                 when (alert) {
                     is AddTorrentAlert -> {
-                        val th = alert.handle()
-                        if (th != null && th.isValid) {
-                            val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
-                            handles[hash] = th
-                            val meta = metas[hash]
-                            if (meta != null) {
-                                if (meta.isPaused) th.pause()
-                                if (meta.isSequential) th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                            }
-                            if (repo.loadSettings().autoBoostTrackers) {
-                                injectTrackers(th)
-                            }
-                            persistMetas()
-                        }
-                    }
-                    is MetadataReceivedAlert -> {
-                        val th = alert.handle()
-                        if (th != null && th.isValid) {
-                            val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
-                            handles[hash] = th
-                            val ti = th.torrentFile()
-                            if (ti != null) {
-                                metas[hash]?.let { cur ->
-                                    metas[hash] = cur.copy(
-                                        name = ti.name().ifBlank { cur.name }
-                                    )
-                                }
-                                th.saveResumeData()
-                                persistMetas()
-                            }
-                        }
-                    }
-                    is SaveResumeDataAlert -> {
-                        val th = alert.handle()
-                        if (th != null && th.isValid) {
-                            val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
+                        val th = alert.handle() ?: return
+                        if (!th.isValid) return
+                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
+                        handles[hash] = th
+                        engineExec.execute {
                             try {
-                                val buf = AddTorrentParams.writeResumeDataBuf(alert.params())
-                                if (buf != null && buf.isNotEmpty()) {
-                                    repo.resumeFileFor(hash).writeBytes(buf)
+                                val meta = metas[hash]
+                                if (meta != null) {
+                                    if (meta.isPaused) th.pause()
+                                    if (meta.isSequential) th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                                }
+                                if (repo.loadSettings().autoBoostTrackers && th.isValid) {
+                                    injectTrackers(th)
                                 }
                             } catch (_: Throwable) {
                             }
                         }
                     }
+                    is MetadataReceivedAlert -> {
+                        val th = alert.handle() ?: return
+                        if (!th.isValid) return
+                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
+                        handles[hash] = th
+                        engineExec.execute {
+                            try {
+                                if (!th.isValid) return@execute
+                                val ti = th.torrentFile() ?: return@execute
+                                metas[hash]?.let { cur ->
+                                    metas[hash] = cur.copy(name = ti.name().ifBlank { cur.name })
+                                }
+                                th.saveResumeData()
+                                persistMetas()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                    is SaveResumeDataAlert -> {
+                        val th = alert.handle() ?: return
+                        if (!th.isValid) return
+                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
+                        val buf = try {
+                            AddTorrentParams.writeResumeDataBuf(alert.params())
+                        } catch (_: Throwable) {
+                            null
+                        } ?: return
+                        if (buf.isNotEmpty()) {
+                            cacheExec.execute {
+                                try {
+                                    repo.resumeFileFor(hash).writeBytes(buf)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                    }
                     is TorrentFinishedAlert -> {
-                        val th = alert.handle()
-                        if (th != null && th.isValid) {
-                            val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
-                            val name = metas[hash]?.name ?: th.status()?.name().orEmpty()
-                            th.saveResumeData()
-                            emitToast("下载完成：$name")
+                        val th = alert.handle() ?: return
+                        if (!th.isValid) return
+                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
+                        val name = metas[hash]?.name ?: hash.take(8)
+                        emitToast("下载完成：$name")
+                        engineExec.execute {
+                            try {
+                                if (th.isValid) th.saveResumeData()
+                            } catch (_: Throwable) {
+                            }
                         }
                     }
                     is TorrentErrorAlert -> {
-                        val th = alert.handle()
-                        if (th != null && th.isValid) {
-                            val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
-                            errors[hash] = alert.message().orEmpty()
-                        }
+                        val th = alert.handle() ?: return
+                        if (!th.isValid) return
+                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
+                        errors[hash] = alert.message().orEmpty()
                     }
                 }
             } catch (_: Throwable) {
@@ -465,7 +516,9 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                 var flags = torrent_flags_t().or_(TorrentFlags.AUTO_MANAGED)
                 if (cfg.sequentialByDefault) flags = flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
                 lastReboostAt[hash] = System.currentTimeMillis()
+                markEngineActive()
                 session.download(boosted, saveDir, flags)
+                mainHandler.postDelayed({ clearCrashLock() }, 8000L)
             } catch (t: Throwable) {
                 val msg = "${t.javaClass.simpleName}: ${t.message ?: "添加失败"}"
                 errors[hash] = msg
@@ -480,10 +533,11 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     }
 
     private fun scheduleMetadataCacheFallback(hash: String) {
+        // Save cached .torrent safely to disk without doing a live remove+re-add (prevents libtorrent4j native race)
         if (!cacheAttempted.add(hash)) return
         cacheExec.execute {
             try {
-                Thread.sleep(5000L)
+                Thread.sleep(6000L)
                 val existing = handles[hash]
                 if (!metas.containsKey(hash)) return@execute
                 if (existing != null && existing.isValid && existing.torrentFile() != null) return@execute
@@ -495,27 +549,14 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                 tf.writeBytes(bytes)
                 engineExec.execute {
                     val curMeta = metas[hash] ?: return@execute
-                    val curHandle = handles[hash]
-                    if (curHandle != null && curHandle.isValid && curHandle.torrentFile() != null) return@execute
-                    try {
-                        if (curHandle != null && curHandle.isValid) {
-                            session.remove(curHandle)
-                        }
-                        val flags = torrent_flags_t().or_(TorrentFlags.AUTO_MANAGED)
-                        if (curMeta.isPaused) flags.or_(TorrentFlags.PAUSED)
-                        if (curMeta.isSequential) flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                        val saveDir = File(curMeta.saveDir).apply { mkdirs() }
-                        metas[hash] = curMeta.copy(
-                            name = ti.name().ifBlank { curMeta.name },
-                            torrentFilePath = tf.absolutePath
-                        )
-                        persistMetas()
-                        session.download(ti, saveDir, null, null, null, flags)
-                        emitToast("已通过种子缓存加速解析：${ti.name().ifBlank { hash.take(8) }}")
-                    } catch (_: Exception) {
-                    }
+                    metas[hash] = curMeta.copy(
+                        name = ti.name().ifBlank { curMeta.name },
+                        torrentFilePath = tf.absolutePath
+                    )
+                    persistMetas()
+                    emitToast("已缓存到种子文件，重启任务后生效：${ti.name().ifBlank { hash.take(8) }}")
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
     }
@@ -1033,7 +1074,6 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                                 lastReboostAt[hash] = now
                                 try {
                                     injectTrackers(th)
-                                    th.swig().force_dht_announce()
                                 } catch (_: Throwable) {
                                 }
                             }
@@ -1074,10 +1114,11 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
 
     fun shutdown() {
         started = false
+        clearCrashLock()
         try {
             handles.values.forEach { if (it.isValid) it.saveResumeData() }
             session.stop()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         engineExec.shutdownNow()
         cacheExec.shutdownNow()
