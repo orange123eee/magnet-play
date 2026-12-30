@@ -1040,13 +1040,26 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
         var sumUl = 0L
         for ((hash, meta) in metas) {
             val th = findOwnedHandle(hash)
-            val st = if (th != null && th.isValid) {
-                trace("snap.status:${hash.take(8)}")
-                th.status()
+            val st = if (th != null) {
+                try {
+                    if (th.isValid) {
+                        trace("snap.status:${hash.take(8)}")
+                        th.status()
+                    } else null
+                } catch (_: Throwable) {
+                    handles.remove(hash)
+                    null
+                }
             } else null
-            val ti = if (th != null && th.isValid) {
-                trace("snap.torrentFile:${hash.take(8)}")
-                th.torrentFile()
+            val ti = if (th != null && st != null) {
+                try {
+                    if (th.isValid && st.state() != TorrentStatus.State.DOWNLOADING_METADATA) {
+                        trace("snap.torrentFile:${hash.take(8)}")
+                        th.torrentFile()
+                    } else null
+                } catch (_: Throwable) {
+                    null
+                }
             } else null
             val hasMeta = ti != null && ti.numFiles() > 0
             val total = st?.totalWanted()?.takeIf { it > 0L } ?: ti?.totalSize() ?: 0L
@@ -1124,36 +1137,41 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
             override fun run() {
                 if (!started) return
                 engineExec.execute {
-                    val snaps = buildSnapshots()
+                    val snaps = try {
+                        buildSnapshots()
+                    } catch (_: Throwable) {
+                        buildMetaOnlySnapshots()
+                    }
                     val now = System.currentTimeMillis()
                     // Gentle auto-reboost for stalled unpaused tasks every 45s
                     if (repo.loadSettings().autoBoostTrackers) {
                         handles.forEach { (hash, th) ->
-                            if (!th.isValid) return@forEach
-                            val st = th.status() ?: return@forEach
-                            val paused = st.flags().and_(TorrentFlags.PAUSED).non_zero()
-                            if (paused || st.isFinished) return@forEach
-                            val stalled = (th.torrentFile() == null) || st.downloadPayloadRate() <= 0
-                            val last = lastReboostAt[hash] ?: 0L
-                            if (stalled && now - last > 45_000L) {
-                                lastReboostAt[hash] = now
-                                try {
+                            try {
+                                if (!th.isValid) return@forEach
+                                val st = th.status() ?: return@forEach
+                                val paused = st.flags().and_(TorrentFlags.PAUSED).non_zero()
+                                if (paused || st.isFinished) return@forEach
+                                val stalled = st.state() == TorrentStatus.State.DOWNLOADING_METADATA || st.downloadPayloadRate() <= 0
+                                val last = lastReboostAt[hash] ?: 0L
+                                if (stalled && now - last > 45_000L) {
+                                    lastReboostAt[hash] = now
                                     injectTrackers(th)
-                                } catch (_: Throwable) {
                                 }
+                            } catch (_: Throwable) {
                             }
                         }
                     }
                     if (now - lastGlobalTick > 15_000L) {
                         lastGlobalTick = now
                         handles.values.forEach { th ->
-                            // Only request resume data when metadata has already been received (prevents libtorrent 2.1 SIGSEGV)
-                            if (th.isValid && th.torrentFile() != null && th.status()?.isFinished != true) {
-                                try {
+                            try {
+                                // Only request resume data when metadata has already been received
+                                val st = if (th.isValid) th.status() else null
+                                if (st != null && st.state() != TorrentStatus.State.DOWNLOADING_METADATA && !st.isFinished) {
                                     trace("tick.saveResume")
                                     th.saveResumeData()
-                                } catch (_: Throwable) {
                                 }
+                            } catch (_: Throwable) {
                             }
                         }
                     }
