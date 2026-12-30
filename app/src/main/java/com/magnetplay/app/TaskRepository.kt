@@ -74,7 +74,13 @@ class TaskRepository(context: Context) {
         }
         val tmp = File(tasksFile.parentFile, ".tasks.json.tmp")
         tmp.writeText(arr.toString(2), Charsets.UTF_8)
-        tmp.renameTo(tasksFile)
+        if (!tmp.renameTo(tasksFile)) {
+            try {
+                tmp.copyTo(tasksFile, overwrite = true)
+            } finally {
+                tmp.delete()
+            }
+        }
     }
 
     fun deleteMetaFiles(infoHash: String) {

@@ -82,6 +82,7 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
 
         setContentView(buildRootView())
         requestNotificationPermissionIfNeeded()
+        showLastCrashIfPresent()
         handleIncomingIntent(intent)
         engine.addListener(this)
     }
@@ -533,17 +534,25 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(14) }
             setOnClickListener {
-                val magnets = MagnetUtils.extractMagnets(input.text.toString())
-                if (magnets.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "未识别到有效的磁力链接或 InfoHash", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
+                try {
+                    val magnets = MagnetUtils.extractMagnets(input.text.toString())
+                    if (magnets.isEmpty()) {
+                        Toast.makeText(this@MainActivity, "未识别到有效的磁力链接或 InfoHash", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    var added = 0
+                    for (m in magnets) {
+                        if (engine.addMagnet(m)) added++
+                    }
+                    if (added > 0) DownloadService.ensureRunning(this@MainActivity)
+                    dialog.dismiss()
+                } catch (t: Throwable) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("添加失败")
+                        .setMessage("${t.javaClass.simpleName}: ${t.message.orEmpty()}")
+                        .setPositiveButton("确定", null)
+                        .show()
                 }
-                var added = 0
-                for (m in magnets) {
-                    if (engine.addMagnet(m)) added++
-                }
-                if (added > 0) DownloadService.ensureRunning(this@MainActivity)
-                dialog.dismiss()
             }
         }
         box.addView(confirmBtn)
@@ -1119,6 +1128,26 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
             if (!granted) {
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+    }
+
+    private fun showLastCrashIfPresent() {
+        try {
+            val f = MagnetPlayApp.crashLogFile(this)
+            if (!f.isFile || f.length() == 0L) return
+            val log = f.readText(Charsets.UTF_8)
+            AlertDialog.Builder(this)
+                .setTitle("检测到上次异常退出")
+                .setMessage(log.take(1500))
+                .setNegativeButton("清除") { _, _ -> f.delete() }
+                .setPositiveButton("复制日志") { _, _ ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("crash", log))
+                    Toast.makeText(this, "已复制崩溃日志，可发给我定位修复", Toast.LENGTH_SHORT).show()
+                    f.delete()
+                }
+                .show()
+        } catch (_: Throwable) {
         }
     }
 

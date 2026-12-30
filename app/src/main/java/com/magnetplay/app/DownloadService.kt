@@ -14,6 +14,7 @@ import androidx.core.app.NotificationManagerCompat
 /**
  * Foreground data-sync service keeping libtorrent alive in background with live speed notification
  * and quick Pause All / Resume All / Stop controls.
+ * Hardened against Android 14/15/OEM foreground-service policy exceptions so it never crashes the app.
  */
 class DownloadService : Service(), TorrentEngine.Listener {
 
@@ -21,19 +22,38 @@ class DownloadService : Service(), TorrentEngine.Listener {
     private var latestDl: Long = 0L
     private var latestUl: Long = 0L
     private var latestDht: Long = 0L
+    private var foregroundStarted: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
-        MagnetPlayApp.instance.engine.addListener(this)
-        startForegroundSafe(buildNotification())
+        try {
+            MagnetPlayApp.instance.engine.addListener(this)
+            foregroundStarted = startForegroundSafe(buildNotification())
+            if (!foregroundStarted) {
+                stopSelf()
+            }
+        } catch (_: Throwable) {
+            foregroundStarted = false
+            stopSelf()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!foregroundStarted) {
+            foregroundStarted = startForegroundSafe(buildNotification())
+            if (!foregroundStarted) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
         when (intent?.action) {
             ACTION_PAUSE_ALL -> MagnetPlayApp.instance.engine.pauseAll()
             ACTION_RESUME_ALL -> MagnetPlayApp.instance.engine.resumeAll()
             ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Throwable) {
+                }
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -47,23 +67,35 @@ class DownloadService : Service(), TorrentEngine.Listener {
         latestDl = totalDl
         latestUl = totalUl
         latestDht = dht
-        updateNotification()
+        if (foregroundStarted) updateNotification()
     }
 
     override fun onEventToast(message: String) = Unit
 
-    private fun startForegroundSafe(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notification)
+    private fun startForegroundSafe(notification: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+            true
+        } catch (_: Throwable) {
+            // Fallback without type on older/quirky OEM ROMs
+            try {
+                startForeground(NOTIF_ID, notification)
+                true
+            } catch (_: Throwable) {
+                false
+            }
         }
     }
 
     private fun updateNotification() {
         try {
+            if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return
             NotificationManagerCompat.from(this).notify(NOTIF_ID, buildNotification())
-        } catch (_: SecurityException) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -127,7 +159,10 @@ class DownloadService : Service(), TorrentEngine.Listener {
     }
 
     override fun onDestroy() {
-        MagnetPlayApp.instance.engine.removeListener(this)
+        try {
+            MagnetPlayApp.instance.engine.removeListener(this)
+        } catch (_: Throwable) {
+        }
         super.onDestroy()
     }
 
@@ -141,14 +176,20 @@ class DownloadService : Service(), TorrentEngine.Listener {
         const val ACTION_STOP = "com.magnetplay.app.ACTION_STOP"
 
         fun ensureRunning(context: Context) {
-            val intent = Intent(context, DownloadService::class.java).setAction(ACTION_START)
             try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !NotificationManagerCompat.from(context).areNotificationsEnabled()
+                ) {
+                    // Don't risk OEM FGS crash when notification permission is denied
+                    return
+                }
+                val intent = Intent(context, DownloadService::class.java).setAction(ACTION_START)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
     }

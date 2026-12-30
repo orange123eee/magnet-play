@@ -95,7 +95,7 @@ jobs:
               "apk_sha256": hashlib.sha256(apk_bytes).hexdigest(),
               "apk_url": f"{base}/MagnetPlay-arm64-v8a.apk",
               "commit": commit,
-              "notes": f"MagnetPlay v{vname}（全量并发 Tracker 广播 · 种子缓存兜底 · 网络体检 · 任务搜索排序与诊断 · 自动下一集 · 记住倍速）",
+              "notes": f"MagnetPlay v{vname}（紧急修复添加磁力闪退与记录丢失 · 前台服务兼容 · 崩溃日志自动收集）",
           }
           pathlib.Path("dist/update.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           print("APK_SIZE:", len(apk_bytes))
