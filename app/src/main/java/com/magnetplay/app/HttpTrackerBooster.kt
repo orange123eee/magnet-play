@@ -10,6 +10,7 @@ import java.util.concurrent.Executors
 
 data class TrackerPeerResult(
     val peers: List<Pair<String, Int>>,
+    val filteredFakeCount: Int,
     val okTrackers: Int,
     val totalTrackers: Int,
     val totalSeeds: Int,
@@ -32,7 +33,7 @@ object HttpTrackerBooster {
     fun announceForPeers(infoHashHex: String, trackers: List<String>, timeoutMs: Int = 5000): TrackerPeerResult {
         val cleanHex = infoHashHex.trim().lowercase(Locale.ROOT)
         if (cleanHex.length != 40) {
-            return TrackerPeerResult(emptyList(), 0, 0, 0, "invalid hash")
+            return TrackerPeerResult(emptyList(), 0, 0, 0, 0, "invalid hash")
         }
         val httpTrackers = trackers
             .map { it.trim() }
@@ -40,7 +41,7 @@ object HttpTrackerBooster {
             .distinct()
             .take(18)
         if (httpTrackers.isEmpty()) {
-            return TrackerPeerResult(emptyList(), 0, 0, 0, "no http trackers")
+            return TrackerPeerResult(emptyList(), 0, 0, 0, 0, "no http trackers")
         }
 
         val infoHashBytes = ByteArray(20) { i -> cleanHex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
@@ -130,13 +131,35 @@ object HttpTrackerBooster {
             lastErr = t.javaClass.simpleName
         }
 
+        val realPeers = allPeers.filterNot { (ip, _) -> isBogusOrProxyIp(ip) }
+        val filteredFake = allPeers.size - realPeers.size
         return TrackerPeerResult(
-            peers = allPeers.toList(),
+            peers = realPeers,
+            filteredFakeCount = filteredFake,
             okTrackers = okCount,
             totalTrackers = httpTrackers.size,
             totalSeeds = maxSeeds,
             lastError = lastErr
         )
+    }
+
+    /** Filter out private/loopback/Cloudflare reverse-proxy IPs that trackers behind CF mistakenly echo as peers. */
+    fun isBogusOrProxyIp(ip: String): Boolean {
+        val clean = ip.removePrefix("::ffff:").lowercase(Locale.ROOT)
+        val parts = clean.split('.')
+        if (parts.size != 4) return false // IPv6 left intact
+        val a = parts[0].toIntOrNull() ?: return true
+        val b = parts[1].toIntOrNull() ?: return true
+        return when {
+            a == 0 || a == 10 || a == 127 || a >= 224 -> true
+            a == 192 && b == 168 -> true
+            a == 172 && b in 16..31 -> true
+            // Cloudflare proxy IPv4 ranges (172.64.0.0/13, 104.16.0.0/12, 162.158.0.0/15, 198.41.128.0/17)
+            a == 172 && b in 64..71 -> true
+            a == 104 && b in 16..31 -> true
+            a == 162 && (b == 158 || b == 159) -> true
+            else -> false
+        }
     }
 
     fun extractBencodeInt(data: ByteArray, key: String): Int? {

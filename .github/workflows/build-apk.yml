@@ -97,7 +97,7 @@ jobs:
               "apk_sha256": hashlib.sha256(apk_bytes).hexdigest(),
               "apk_url": f"{base}/MagnetPlay-arm64-v8a.apk",
               "commit": commit,
-              "notes": f"MagnetPlay v{vname}（修复 Android 静态 OpenSSL HTTPS Tracker 失败 · 内置 Kotlin HTTP 直连节点注入 connectPeer · 诊断展示直连探测结果）",
+              "notes": f"MagnetPlay v{vname}（过滤 Cloudflare 假节点避免循环重连 · 恢复并行拉取 itorrents.org 种子缓存并安全热加载文件列表）",
           }
           pathlib.Path("dist/update.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           print("APK_SIZE:", len(apk_bytes))

@@ -616,8 +616,63 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     private fun triggerHttpPeerBoost(hash: String, announceToast: Boolean) {
         cacheExec.execute {
             try {
+                // 1) Parallel .torrent cache fetch (saves & safely applies when user's proxy reaches itorrents.org)
+                val curMeta = metas[hash]
+                val curHandle = findOwnedHandle(hash)
+                val needsMeta = curHandle == null || (try {
+                    curHandle.status()?.state() == TorrentStatus.State.DOWNLOADING_METADATA
+                } catch (_: Throwable) {
+                    true
+                })
+                if (needsMeta && curMeta != null && cacheAttempted.add(hash)) {
+                    val bytes = TorrentCacheResolver.tryFetchTorrentBytes(hash, timeoutMs = 8000)
+                    if (bytes != null) {
+                        try {
+                            val ti = TorrentInfo(bytes)
+                            if (ti.infoHash().toHex().lowercase(Locale.ROOT) == hash) {
+                                val tf = repo.torrentFileFor(hash)
+                                tf.writeBytes(bytes)
+                                engineExec.execute {
+                                    val latestMeta = metas[hash] ?: return@execute
+                                    metas[hash] = latestMeta.copy(
+                                        name = ti.name().ifBlank { latestMeta.name },
+                                        torrentFilePath = tf.absolutePath
+                                    )
+                                    persistMetas()
+                                    emitToast("⚡ 已拉取到种子缓存：${ti.name().ifBlank { hash.take(8) }}")
+                                    // Safely swap magnet task for cached TorrentInfo with a 400ms gap
+                                    val old = findOwnedHandle(hash)
+                                    try {
+                                        if (old != null && old.isValid && old.status()?.state() == TorrentStatus.State.DOWNLOADING_METADATA) {
+                                            session.remove(old)
+                                            handles.remove(hash)
+                                            mainHandler.postDelayed({
+                                                engineExec.execute {
+                                                    try {
+                                                        val m = metas[hash] ?: return@execute
+                                                        var flags = torrent_flags_t().or_(TorrentFlags.AUTO_MANAGED)
+                                                        if (m.isPaused) flags = flags.or_(TorrentFlags.PAUSED)
+                                                        if (m.isSequential) flags = flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                                                        session.download(ti, File(m.saveDir).apply { mkdirs() }, null, null, null, flags)
+                                                        pushSnapshotsAsync()
+                                                    } catch (_: Throwable) {
+                                                    }
+                                                }
+                                            }, 500L)
+                                        }
+                                    } catch (_: Throwable) {
+                                    }
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+
+                // 2) Parallel Kotlin HTTP/HTTPS tracker announce (filtered to real peer IPs only)
                 val res = HttpTrackerBooster.announceForPeers(hash, TrackerBooster.getTrackers(appContext))
-                val summary = "HTTP直连 ${res.okTrackers}/${res.totalTrackers} 有效 · 发现 ${res.peers.size} 节点 · 最高做种 ${res.totalSeeds}" +
+                val filterNote = if (res.filteredFakeCount > 0) "（过滤代理假IP ${res.filteredFakeCount}）" else ""
+                val summary = "HTTP直连 ${res.okTrackers}/${res.totalTrackers} 有效 · 真实节点 ${res.peers.size}$filterNote · 最高做种 ${res.totalSeeds}" +
                     if (res.okTrackers == 0 && res.lastError.isNotBlank()) "（${res.lastError}）" else ""
                 lastHttpProbeNote[hash] = summary
                 if (res.peers.isNotEmpty()) {
@@ -634,7 +689,7 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                             }
                             trace("http.connectPeer:$injected/${res.peers.size}")
                             if (announceToast && injected > 0) {
-                                emitToast("HTTP直连发现 $injected 个真实节点（来自 ${res.okTrackers} 个 Tracker）")
+                                emitToast("直连发现 $injected 个真实节点（来自 ${res.okTrackers} 个 Tracker）")
                             }
                         } catch (_: Throwable) {
                         }
@@ -757,8 +812,9 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                 val th = findOwnedHandle(hash)
                 if (th != null) {
                     val added = injectTrackers(th)
-                    emitToast(if (added > 0) "已新增 $added 条优选 Tracker 并启动直连探测" else "正在执行 HTTP/HTTPS 节点直连探测…")
+                    emitToast(if (added > 0) "已新增 $added 条优选 Tracker 并启动直连探测" else "正在执行 HTTP/HTTPS 节点与种子缓存探测…")
                 }
+                cacheAttempted.remove(hash)
                 triggerHttpPeerBoost(hash, announceToast = true)
             } else {
                 var n = 0
@@ -806,8 +862,8 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
         errors.remove(hash)
         speedHistories.remove(hash)
         lastReboostAt.remove(hash)
-        lastHttpProbeNote.remove(hash)
         cacheAttempted.remove(hash)
+        lastHttpProbeNote.remove(hash)
         persistMetas()
         engineExec.execute {
             val th = handles.remove(hash)

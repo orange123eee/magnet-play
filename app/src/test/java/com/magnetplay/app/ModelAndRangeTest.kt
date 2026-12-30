@@ -140,4 +140,14 @@ class ModelAndRangeTest {
         val peers = HttpTrackerBooster.parseCompactPeers(data)
         assertEquals(listOf("101.66.197.143" to 50000, "113.1.99.247" to 15000), peers)
     }
+
+    @Test
+    fun filtersCloudflareAndPrivateIps() {
+        assertTrue(HttpTrackerBooster.isBogusOrProxyIp("172.69.134.85"))
+        assertTrue(HttpTrackerBooster.isBogusOrProxyIp("::ffff:172.70.214.96"))
+        assertTrue(HttpTrackerBooster.isBogusOrProxyIp("104.21.1.2"))
+        assertTrue(HttpTrackerBooster.isBogusOrProxyIp("192.168.1.5"))
+        assertTrue(!HttpTrackerBooster.isBogusOrProxyIp("101.66.197.143"))
+        assertTrue(!HttpTrackerBooster.isBogusOrProxyIp("113.1.99.247"))
+    }
 }
