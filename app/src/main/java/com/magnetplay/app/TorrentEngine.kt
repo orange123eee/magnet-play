@@ -102,8 +102,7 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
             if (!started || !session.isRunning) return null
             val clean = infoHash.lowercase(Locale.ROOT)
             if (clean.length != 40) return null
-            val raw = ByteArray(20) { i -> clean.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
-            val th = session.find(Sha1Hash(raw))
+            val th = session.find(Sha1Hash.parseHex(clean))
             if (th != null && th.isValid) {
                 handles[clean] = th
                 th
