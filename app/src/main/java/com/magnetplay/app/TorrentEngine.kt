@@ -14,6 +14,7 @@ import org.libtorrent4j.SessionHandle
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
+import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
@@ -71,6 +72,43 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     private var lastGlobalTick = 0L
 
     private val crashLockFile = File(appContext.filesDir, "engine_active.lock")
+    private val traceLogFile = File(appContext.filesDir, "engine_trace.log")
+    private val traceBuf = ArrayDeque<String>(24)
+
+    /** Synchronously append a breadcrumb line so even SIGSEGV pinpoints the exact native call. */
+    private fun trace(step: String) {
+        try {
+            val line = "${System.currentTimeMillis() % 100000} $step"
+            synchronized(traceBuf) {
+                traceBuf.addLast(line)
+                while (traceBuf.size > 20) traceBuf.removeFirst()
+                val text = traceBuf.joinToString("\n")
+                java.io.FileOutputStream(traceLogFile, false).use { fos ->
+                    fos.write(text.toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Safely look up an owned TorrentHandle from session by infoHash (never keep dangling alert.handle() refs). */
+    private fun findOwnedHandle(infoHash: String): TorrentHandle? {
+        return try {
+            if (!started || !session.isRunning) return null
+            val th = session.find(Sha1Hash(infoHash.lowercase(Locale.ROOT)))
+            if (th != null && th.isValid) {
+                handles[infoHash.lowercase(Locale.ROOT)] = th
+                th
+            } else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     init {
         // Pre-load saved task records synchronously so task history is never lost even if engine startup is delayed/fails
@@ -243,8 +281,11 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                 val params = SessionParams(sp).apply {
                     setPosixDiskIO()
                 }
+                trace("session.addListener")
                 session.addListener(alertListener)
+                trace("session.start(posix)")
                 session.start(params)
+                trace("session.started")
                 started = true
                 startError = ""
                 if (safeModeTriggered) {
@@ -252,7 +293,9 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                 } else if (metas.values.any { !it.isPaused }) {
                     markEngineActive()
                 }
+                trace("restoreSavedTasks")
                 restoreSavedTasks()
+                trace("scheduleTick")
                 scheduleTick()
                 // Clear crash lock after 8s of healthy operation
                 mainHandler.postDelayed({ clearCrashLock() }, 8000L)
@@ -289,50 +332,62 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
         )
 
         override fun alert(alert: Alert<*>) {
-            // Keep alertsLoop strictly non-blocking: dispatch all mutating calls & I/O to engineExec
+            // Strictly extract plain strings only on alertsLoop; never store alert.handle() or mutate JNI here
             try {
                 when (alert) {
                     is AddTorrentAlert -> {
-                        val th = alert.handle() ?: return
-                        if (!th.isValid) return
-                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
-                        handles[hash] = th
+                        val hash = try {
+                            alert.handle()?.infoHash()?.toHex()?.lowercase(Locale.ROOT)
+                        } catch (_: Throwable) {
+                            null
+                        } ?: return
+                        trace("alert:ADD_TORRENT:${hash.take(8)}")
                         engineExec.execute {
                             try {
+                                val th = findOwnedHandle(hash) ?: return@execute
                                 val meta = metas[hash]
                                 if (meta != null) {
-                                    if (meta.isPaused) th.pause()
-                                    if (meta.isSequential) th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                                }
-                                if (repo.loadSettings().autoBoostTrackers && th.isValid) {
-                                    injectTrackers(th)
+                                    if (meta.isPaused) {
+                                        trace("th.pause:${hash.take(8)}")
+                                        th.pause()
+                                    }
+                                    if (meta.isSequential) {
+                                        trace("th.setSeq:${hash.take(8)}")
+                                        th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                                    }
                                 }
                             } catch (_: Throwable) {
                             }
                         }
                     }
                     is MetadataReceivedAlert -> {
-                        val th = alert.handle() ?: return
-                        if (!th.isValid) return
-                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
-                        handles[hash] = th
+                        val hash = try {
+                            alert.handle()?.infoHash()?.toHex()?.lowercase(Locale.ROOT)
+                        } catch (_: Throwable) {
+                            null
+                        } ?: return
+                        trace("alert:METADATA_RECEIVED:${hash.take(8)}")
                         engineExec.execute {
                             try {
-                                if (!th.isValid) return@execute
+                                val th = findOwnedHandle(hash) ?: return@execute
                                 val ti = th.torrentFile() ?: return@execute
                                 metas[hash]?.let { cur ->
                                     metas[hash] = cur.copy(name = ti.name().ifBlank { cur.name })
                                 }
-                                th.saveResumeData()
                                 persistMetas()
+                                trace("th.saveResumeMeta:${hash.take(8)}")
+                                th.saveResumeData()
                             } catch (_: Throwable) {
                             }
                         }
                     }
                     is SaveResumeDataAlert -> {
-                        val th = alert.handle() ?: return
-                        if (!th.isValid) return
-                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
+                        val hash = try {
+                            alert.handle()?.infoHash()?.toHex()?.lowercase(Locale.ROOT)
+                        } catch (_: Throwable) {
+                            null
+                        } ?: return
+                        trace("alert:SAVE_RESUME:${hash.take(8)}")
                         val buf = try {
                             AddTorrentParams.writeResumeDataBuf(alert.params())
                         } catch (_: Throwable) {
@@ -348,23 +403,23 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                         }
                     }
                     is TorrentFinishedAlert -> {
-                        val th = alert.handle() ?: return
-                        if (!th.isValid) return
-                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
+                        val hash = try {
+                            alert.handle()?.infoHash()?.toHex()?.lowercase(Locale.ROOT)
+                        } catch (_: Throwable) {
+                            null
+                        } ?: return
+                        trace("alert:FINISHED:${hash.take(8)}")
                         val name = metas[hash]?.name ?: hash.take(8)
                         emitToast("下载完成：$name")
-                        engineExec.execute {
-                            try {
-                                if (th.isValid) th.saveResumeData()
-                            } catch (_: Throwable) {
-                            }
-                        }
                     }
                     is TorrentErrorAlert -> {
-                        val th = alert.handle() ?: return
-                        if (!th.isValid) return
-                        val hash = th.infoHash().toHex().lowercase(Locale.ROOT)
+                        val hash = try {
+                            alert.handle()?.infoHash()?.toHex()?.lowercase(Locale.ROOT)
+                        } catch (_: Throwable) {
+                            null
+                        } ?: return
                         errors[hash] = alert.message().orEmpty()
+                        trace("alert:ERROR:${hash.take(8)}")
                     }
                 }
             } catch (_: Throwable) {
@@ -411,16 +466,18 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
     }
 
     private fun injectTrackers(th: TorrentHandle) {
-        val trackers = TrackerBooster.getTrackers(appContext)
+        val trackers = TrackerBooster.getTrackers(appContext).take(25)
+        trace("injectTrackers(${trackers.size})")
         for (tr in trackers) {
             try {
                 th.addTracker(AnnounceEntry(tr))
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
         try {
+            trace("th.forceReannounce")
             th.forceReannounce(0)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -517,7 +574,9 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                 if (cfg.sequentialByDefault) flags = flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
                 lastReboostAt[hash] = System.currentTimeMillis()
                 markEngineActive()
+                trace("session.download.magnet:${hash.take(8)}:len=${boosted.length}")
                 session.download(boosted, saveDir, flags)
+                trace("session.download.done:${hash.take(8)}")
                 mainHandler.postDelayed({ clearCrashLock() }, 8000L)
             } catch (t: Throwable) {
                 val msg = "${t.javaClass.simpleName}: ${t.message ?: "添加失败"}"
@@ -980,9 +1039,15 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
         var sumDl = 0L
         var sumUl = 0L
         for ((hash, meta) in metas) {
-            val th = handles[hash]
-            val st = if (th != null && th.isValid) th.status() else null
-            val ti = if (th != null && th.isValid) th.torrentFile() else null
+            val th = findOwnedHandle(hash)
+            val st = if (th != null && th.isValid) {
+                trace("snap.status:${hash.take(8)}")
+                th.status()
+            } else null
+            val ti = if (th != null && th.isValid) {
+                trace("snap.torrentFile:${hash.take(8)}")
+                th.torrentFile()
+            } else null
             val hasMeta = ti != null && ti.numFiles() > 0
             val total = st?.totalWanted()?.takeIf { it > 0L } ?: ti?.totalSize() ?: 0L
             val done = st?.totalWantedDone() ?: 0L
@@ -1082,10 +1147,12 @@ class TorrentEngine(context: Context, val repo: TaskRepository) {
                     if (now - lastGlobalTick > 15_000L) {
                         lastGlobalTick = now
                         handles.values.forEach { th ->
-                            if (th.isValid && th.status()?.isFinished != true) {
+                            // Only request resume data when metadata has already been received (prevents libtorrent 2.1 SIGSEGV)
+                            if (th.isValid && th.torrentFile() != null && th.status()?.isFinished != true) {
                                 try {
+                                    trace("tick.saveResume")
                                     th.saveResumeData()
-                                } catch (_: Exception) {
+                                } catch (_: Throwable) {
                                 }
                             }
                         }

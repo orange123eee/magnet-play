@@ -97,7 +97,7 @@ jobs:
               "apk_sha256": hashlib.sha256(apk_bytes).hexdigest(),
               "apk_url": f"{base}/MagnetPlay-arm64-v8a.apk",
               "commit": commit,
-              "notes": f"MagnetPlay v{vname}（固定签名支持以后直接覆盖更新 · POSIX 磁盘模式防闪退 · 防循环崩溃保护 · 原生退出日志诊断）",
+              "notes": f"MagnetPlay v{vname}（修复 TorrentHandle 跨线程悬垂指针 SIGSEGV · 禁元数据前 saveResume · 引擎面包屑精准追踪）",
           }
           pathlib.Path("dist/update.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           print("APK_SIZE:", len(apk_bytes))

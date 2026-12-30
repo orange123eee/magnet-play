@@ -1202,6 +1202,10 @@ class MainActivity : AppCompatActivity(), TorrentEngine.Listener {
                 }
             }
             if (parts.isEmpty()) return
+            val traceFile = java.io.File(filesDir, "engine_trace.log")
+            if (traceFile.isFile && traceFile.length() > 0L) {
+                parts.add("【最后执行的引擎步骤】\n" + traceFile.readText(Charsets.UTF_8).takeLast(900))
+            }
             val report = parts.joinToString("\n\n---\n\n")
             AlertDialog.Builder(this)
                 .setTitle("检测到上次异常退出")
